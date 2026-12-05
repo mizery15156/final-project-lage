@@ -359,6 +359,43 @@ def add_court():
     else: ex("INSERT INTO courts(venue_id,name,sport,rate) VALUES(?,?,?,?)", v["id"], name, f["sport"], r); flash("Court added.", "ok")
     return redirect(url_for("venue", id=v["id"]))
 
+@app.post("/owner/venue/<int:id>/edit")
+@need("owner")
+def edit_venue(id):
+    own_venue(id); f = request.form; name, addr = f.get("name", "").strip(), f.get("address", "").strip()
+    o, c = toint(f.get("open_h")), toint(f.get("close_h"))
+    if not (2 <= len(name) <= 80 and 3 <= len(addr) <= 160): flash("Enter a venue name and address.", "err")
+    elif o is None or c is None or not (0 <= o < c <= 24): flash("Opening hour must be before closing hour (0-24).", "err")
+    elif one("SELECT 1 FROM slots s JOIN courts c ON c.id=s.court_id WHERE c.venue_id=? AND s.day>=? AND s.status IN('pending','booked') "
+             "AND (s.hour<? OR s.hour>=?)", id, today().isoformat(), o, c):
+        flash("Some booked games fall outside those hours. Keep the hours until they are played.", "err")
+    else: ex("UPDATE venues SET name=?, address=?, open_h=?, close_h=? WHERE id=?", name, addr, o, c, id); flash("Venue updated.", "ok")
+    return redirect(url_for("venue", id=id))
+
+def own_court(id):
+    c = one("SELECT c.*, v.owner_id FROM courts c JOIN venues v ON v.id=c.venue_id WHERE c.id=?", id) or abort(404)
+    if c["owner_id"] != g.user["id"]: abort(403)
+    return c
+
+@app.post("/owner/court/<int:id>/edit")
+@need("owner")
+def edit_court(id):
+    c = own_court(id); name = request.form.get("name", "").strip(); r = cents(request.form.get("rate"))
+    if not 1 <= len(name) <= 40 or r is None: flash("Check the court name and hourly rate (P1-P100,000).", "err")
+    else: ex("UPDATE courts SET name=?, rate=? WHERE id=?", name, r, id); flash("Court updated. New rates apply to new bookings.", "ok")
+    return redirect(url_for("venue", id=c["venue_id"]))
+
+@app.post("/owner/court/<int:id>/delete")
+@need("owner")
+def delete_court(id):
+    c = own_court(id)
+    with tx() as d:   # a court with any booking history stays, so receipts and reports keep working
+        if d.execute("SELECT 1 FROM bookings b JOIN slots s ON s.id=b.slot_id WHERE s.court_id=?", (id,)).fetchone():
+            flash("This court has bookings, so it cannot be deleted. Close its slots instead.", "err")
+        else:
+            d.execute("DELETE FROM slots WHERE court_id=?", (id,)); d.execute("DELETE FROM courts WHERE id=?", (id,)); flash("Court deleted.", "ok")
+    return redirect(url_for("venue", id=c["venue_id"]))
+
 @app.post("/owner/slot/<int:id>/toggle")
 @need("owner")
 def toggle_slot(id):
@@ -572,13 +609,15 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .faq{display:grid;gap:.6rem}.faq details{background:#ffffff0a;border:1px solid var(--line);border-radius:14px;padding:.2rem 1rem;transition:border-color .2s}
 .faq details[open]{border-color:#c6ff3d66}.faq summary{cursor:pointer;font-weight:700;padding:.7rem 0;list-style:none}
 .faq summary::-webkit-details-marker{display:none}.faq summary:after{content:"+";float:right;color:var(--lime);font-weight:900}
-.faq details[open] summary:after{content:"2"}.faq p{margin:0 0 .9rem;color:#c4cfe8}
+.faq details[open] summary:after{content:"\\2212"}.faq p{margin:0 0 .9rem;color:#c4cfe8}
 .legend{display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;list-style:none;padding:0;margin:.8rem 0;font-size:.85rem;color:var(--mut)}.legend .chip{min-width:70px;margin-right:.3rem}
 .tip{border-left:3px solid var(--lime);font-size:.92rem}
 .teams{margin:0 0 .8rem;font-size:.9rem}.teams summary{cursor:pointer;font-weight:700;color:var(--cy)}.teams ol{margin:.4rem 0 0;padding-left:1.3rem}
 .done-pg{max-width:560px;margin:0 auto;text-align:center}.done-pg .receipt{text-align:left}.done-pg .cta{justify-content:center}
 .tick{display:inline-grid;place-items:center;width:4rem;height:4rem;margin:0;border-radius:50%;background:#12d18e2a;color:#4ff0b2;font-size:2rem;font-weight:900}
 .search label{flex:1 1 200px}
+.court-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end;padding:.6rem 0;border-bottom:1px solid var(--line)}.court-row:last-of-type{border-bottom:0}
+.court-row .inl{flex:1}.court-row .inl label{flex:1 1 120px}
 .howliga{display:flex;flex-wrap:wrap;gap:.4rem 1.6rem;padding-left:1.2rem;margin:0 0 1.2rem;color:var(--mut);font-weight:600}
 .part{margin:.6rem 0 .1rem;font-size:.8rem;font-weight:800;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
 .empty{text-align:center!important;padding:1.6rem!important;color:var(--mut)}
@@ -735,6 +774,24 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 <form class="inl" method="post" action="{{ url_for('add_court') }}">{{ csrf() }}<input type="hidden" name="venue_id" value="{{ v.id }}">
 <label>Name<input name="name" required maxlength="40" placeholder="Court 1"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label>
 <label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" placeholder="500"></label><button class="go">Add court</button></form>
+</div>
+<div class="panels">
+  <div class="box panel"><h3>&#9999;&#65039; Edit venue</h3>
+    <form class="inl" method="post" action="{{ url_for('edit_venue', id=v.id) }}">{{ csrf() }}
+      <label>Name<input name="name" required maxlength="80" value="{{ v.name }}"></label>
+      <label>Address<input name="address" required maxlength="160" value="{{ v.address }}"></label>
+      <label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="{{ v.open_h }}" required></label>
+      <label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="{{ v.close_h }}" required></label>
+      <button class="go">Save venue</button></form></div>
+  {% if courts %}<div class="box panel"><h3>&#127936; Courts and rates</h3>
+    {% for c in courts %}<div class="court-row">
+      <form class="inl" method="post" action="{{ url_for('edit_court', id=c.id) }}">{{ csrf() }}
+        <label>{{ c.sport }}<input name="name" required maxlength="40" value="{{ c.name }}"></label>
+        <label>Rate/hr (PHP)<input name="rate" required inputmode="decimal" value="{{ '%g' % (c.rate / 100) }}"></label>
+        <button class="go sm">Save</button></form>
+      <form method="post" action="{{ url_for('delete_court', id=c.id) }}">{{ csrf() }}<button class="btn warn sm">Delete</button></form>
+    </div>{% endfor %}
+    <small>Courts with bookings cannot be deleted; close their slots instead.</small></div>{% endif %}
 </div>{% endif %}{% endblock %}"""
 T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{% block c %}
 <div class="vhead sp-Futsal">

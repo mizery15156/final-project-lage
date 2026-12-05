@@ -108,6 +108,17 @@ class T(unittest.TestCase):
         self.assertEqual(self.cap.get("/dashboard", follow_redirects=False).status_code, 302)
         self.assertIn("disabled", self.post(A.app.test_client(), "/login", email="c1@x.ph", password="password1").get_data(as_text=True))
         self.assertEqual(self.adm.get("/venue/999").status_code, 404)
+        # owner edits: rename + new rate, hours cannot drop a booked game, booked court cannot be deleted
+        self.post(self.owner, "/owner/court/1/edit", name="Main Court", rate="650")
+        self.assertEqual(tuple(db.execute("select name, rate from courts where id=1").fetchone()), ("Main Court", 65000))
+        self.assertIn("fall outside", self.post(self.owner, "/owner/venue/1/edit", name="Hoops", address="Tagum", open_h="9", close_h="10").get_data(as_text=True))
+        self.assertIn("Venue updated", self.post(self.owner, "/owner/venue/1/edit", name="Hoops Arena", address="Tagum", open_h="8", close_h="11").get_data(as_text=True))
+        self.assertIn("cannot be deleted", self.post(self.owner, "/owner/court/1/delete").get_data(as_text=True))
+        self.post(self.owner, "/owner/court", venue_id="1", name="Spare", sport="Futsal", rate="300")
+        spare = db.execute("select id from courts where name='Spare'").fetchone()[0]
+        self.assertEqual(self.cap2.post(f"/owner/court/{spare}/delete", data={"t": tok(self.cap2)}).status_code, 403)
+        self.assertIn("Court deleted", self.post(self.owner, f"/owner/court/{spare}/delete").get_data(as_text=True))
+        self.post(self.owner, "/owner/court/1/edit", name="Court 1", rate="600")  # later checks use the original name
 
     def test_z_hardening(self):
         # non-ASCII CSRF token must be a clean 400, not a crash
