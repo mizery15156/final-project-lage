@@ -28,7 +28,13 @@ DEPOSIT_PCT = 50   # non-refundable deposit = 50% of the slot rate
 HOLD_MIN = 10      # minutes a pending slot stays locked
 SPORTS = ["Basketball", "Badminton", "Futsal", "Pickleball"]
 TS = "%Y-%m-%d %H:%M:%S"
-ICON = {"Basketball": "\U0001F3C0", "Badminton": "\U0001F3F8", "Futsal": "\u26BD", "Pickleball": "\U0001F3D3"}
+ICON = {s: Markup('<svg class="ic" aria-hidden="true"><use href="#i-%s"/></svg>' % s) for s in SPORTS}   # line icons, defined once in base.html
+ICONS = """<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-Basketball" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3v18M5.6 5.6c3 3.2 3 9.6 0 12.8M18.4 5.6c-3 3.2-3 9.6 0 12.8"/></symbol>
+<symbol id="i-Badminton" viewBox="0 0 24 24"><circle cx="12" cy="18.5" r="2.5"/><path d="M9.8 17.3 6.5 4h11l-3.3 13.3M10.2 4l.9 12.1M13.8 4l-.9 12.1M7.6 8.5h8.8"/></symbol>
+<symbol id="i-Futsal" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m12 7.5 3.8 2.8-1.5 4.4H9.7l-1.5-4.4zM12 7.5V3.2M15.8 10.3l4.1-1.4M14.3 14.7l2.6 3.6M9.7 14.7l-2.6 3.6M8.2 10.3 4.1 8.9"/></symbol>
+<symbol id="i-Pickleball" viewBox="0 0 24 24"><path d="M15.3 3.6a5 5 0 0 1 0 7.1l-3.9 3.9a5 5 0 0 1-7.1-7.1l3.9-3.9a5 5 0 0 1 7.1 0z"/><path d="m12.5 13.5 6.8 6.8"/><circle cx="19" cy="5" r="2"/></symbol>
+</svg>"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
@@ -359,6 +365,58 @@ def add_court():
     else: ex("INSERT INTO courts(venue_id,name,sport,rate) VALUES(?,?,?,?)", v["id"], name, f["sport"], r); flash("Court added.", "ok")
     return redirect(url_for("venue", id=v["id"]))
 
+@app.post("/owner/venue/<int:id>/edit")
+@need("owner")
+def edit_venue(id):
+    own_venue(id); f = request.form; name, addr = f.get("name", "").strip(), f.get("address", "").strip()
+    o, c = toint(f.get("open_h")), toint(f.get("close_h"))
+    if not (2 <= len(name) <= 80 and 3 <= len(addr) <= 160): flash("Enter a venue name and address.", "err")
+    elif o is None or c is None or not (0 <= o < c <= 24): flash("Opening hour must be before closing hour (0-24).", "err")
+    elif one("SELECT 1 FROM slots s JOIN courts c ON c.id=s.court_id WHERE c.venue_id=? AND s.day>=? AND s.status IN('pending','booked') "
+             "AND (s.hour<? OR s.hour>=?)", id, today().isoformat(), o, c):
+        flash("Some booked games fall outside those hours. Keep the hours until they are played.", "err")
+    else: ex("UPDATE venues SET name=?, address=?, open_h=?, close_h=? WHERE id=?", name, addr, o, c, id); flash("Venue updated.", "ok")
+    return redirect(url_for("venue", id=id))
+
+def own_court(id):
+    c = one("SELECT c.*, v.owner_id FROM courts c JOIN venues v ON v.id=c.venue_id WHERE c.id=?", id) or abort(404)
+    if c["owner_id"] != g.user["id"]: abort(403)
+    return c
+
+@app.post("/owner/court/<int:id>/edit")
+@need("owner")
+def edit_court(id):
+    c = own_court(id); name = request.form.get("name", "").strip(); r = cents(request.form.get("rate"))
+    if not 1 <= len(name) <= 40 or r is None: flash("Check the court name and hourly rate (P1-P100,000).", "err")
+    else: ex("UPDATE courts SET name=?, rate=? WHERE id=?", name, r, id); flash("Court updated. New rates apply to new bookings.", "ok")
+    return redirect(url_for("venue", id=c["venue_id"]))
+
+@app.post("/owner/court/<int:id>/delete")
+@need("owner")
+def delete_court(id):
+    c = own_court(id)
+    with tx() as d:   # a court with any booking history stays, so receipts and reports keep working
+        if d.execute("SELECT 1 FROM bookings b JOIN slots s ON s.id=b.slot_id WHERE s.court_id=?", (id,)).fetchone():
+            flash("This court has bookings, so it cannot be deleted. Close its slots instead.", "err")
+        else:
+            d.execute("DELETE FROM slots WHERE court_id=?", (id,)); d.execute("DELETE FROM courts WHERE id=?", (id,)); flash("Court deleted.", "ok")
+    return redirect(url_for("venue", id=c["venue_id"]))
+
+@app.post("/owner/venue/<int:id>/day")
+@need("owner")
+def toggle_day(id):
+    """Close (or reopen) every free hour of one day, e.g. for a holiday or repairs."""
+    v = own_venue(id); day = request.form.get("day", ""); act = request.form.get("action")
+    try: d = datetime.strptime(day, "%Y-%m-%d").date()
+    except ValueError: abort(400)
+    if act not in ("close", "open") or not today() <= d <= today() + timedelta(days=30): abort(400)
+    ensure_slots(v, day); frm, to = ("open", "closed") if act == "close" else ("closed", "open")
+    first = local_now().hour + 1 if d == today() else 0   # hours already started stay as they are
+    n = ex("UPDATE slots SET status=? WHERE status=? AND day=? AND hour>=? AND court_id IN (SELECT id FROM courts WHERE venue_id=?)",
+           to, frm, day, first, id).rowcount
+    flash("%d slot%s %s." % (n, "" if n == 1 else "s", "closed" if act == "close" else "reopened"), "ok")
+    return redirect(url_for("venue", id=id, day=day))
+
 @app.post("/owner/slot/<int:id>/toggle")
 @need("owner")
 def toggle_slot(id):
@@ -482,127 +540,162 @@ def payout(id):
     return redirect(url_for("dash"))
 
 # ---------------------------------------------------------------- templates
-CSS = """:root{--bg:#060a13;--bg2:#0e1526;--ink:#eef3ff;--mut:#9aa6c2;--line:#ffffff1a;--lime:#c6ff3d;--cy:#22d3ee;--vi:#8b5cf6;--pk:#ff3d9a;--or:#ff8a3d;--red:#ff6b7a;--g:#12d18e}
+CSS = """:root{--bg:#0d0d0d;--paper:#161616;--ink:#f3efe8;--mut:#a29c91;--line:#2a2a2a;--line2:#3b3b3b;--field:#0f0f0f;
+  --acc:#f26a2e;--acc2:#ff8a50;--accbg:#2a170d;--ok:#4cc38a;--okbg:#10251a;--amb:#e8a83e;--ambbg:#2a2010;--red:#f2715f;--redbg:#2d1512;
+  --hd:Bahnschrift,"DIN Alternate","Arial Narrow",system-ui,sans-serif;--mono:ui-monospace,Consolas,"Cascadia Mono",monospace}
 *{box-sizing:border-box}html{color-scheme:dark;scroll-behavior:smooth}
-body{margin:0;font:16px/1.55 ui-rounded,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh;overflow-x:hidden}
-body:before,body:after{content:"";position:fixed;z-index:-1;width:62vmax;height:62vmax;border-radius:50%;filter:blur(100px);opacity:.38;animation:drift 20s ease-in-out infinite alternate;pointer-events:none}
-body:before{background:var(--vi);top:-26vmax;left:-18vmax}body:after{background:var(--cy);bottom:-32vmax;right:-22vmax;opacity:.24;animation-delay:-10s}
-@keyframes drift{to{transform:translate(9vmax,7vmax) scale(1.18)}}@keyframes rise{from{opacity:0;transform:translateY(22px)}}
-@keyframes shine{to{background-position:200% center}}@keyframes bounce{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-28px) rotate(20deg)}}
-@keyframes pulse{0%{box-shadow:0 0 0 0 #c6ff3daa}100%{box-shadow:0 0 0 20px #c6ff3d00}}@keyframes marq{to{transform:translateX(-50%)}}@keyframes blink{50%{opacity:.3}}
-@keyframes hop{50%{transform:translateY(-3px) rotate(25deg)}}
-@keyframes squash{0%,100%{transform:scaleX(1);opacity:.5}50%{transform:scaleX(.55);opacity:.2}}
-a{color:var(--cy)}
-header{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;justify-content:space-between;padding:.75rem 1.2rem;background:#060a13b8;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
-.brand{font-weight:900;font-size:1.45rem;letter-spacing:-.5px;text-decoration:none;color:#fff}.brand b{background:linear-gradient(90deg,var(--lime),var(--cy));-webkit-background-clip:text;background-clip:text;color:transparent}.brand i{display:inline-block;font-style:normal;animation:hop 2.4s ease-in-out infinite}
-nav{display:flex;flex-wrap:wrap;gap:.4rem 1.1rem;align-items:center}nav a,nav button{color:#cdd8f0;text-decoration:none;background:none;border:0;font:inherit;font-weight:600;cursor:pointer;padding:0;transition:color .2s}nav a:hover,nav button:hover{color:var(--lime)}nav .who{color:var(--mut);font-size:.9rem}
-nav a.btn{color:var(--ink);padding:.35rem .95rem}nav a.btn:hover{color:var(--ink)}
-main{max-width:1100px;margin:0 auto;padding:1.4rem 1rem 3rem}footer{text-align:center;color:var(--mut);font-size:.85rem;padding:2rem 1rem;border-top:1px solid var(--line)}
-h1{font-size:2rem;letter-spacing:-1px;margin:.2rem 0 .6rem;line-height:1.1}h2{margin:2.2rem 0 .8rem;font-size:1.45rem;letter-spacing:-.4px}h3{margin:.2rem 0}.mut,small{color:var(--mut)}
-.hero{position:relative;overflow:hidden;border-radius:26px;padding:3.2rem 2rem;margin-bottom:1.2rem;border:1px solid #ffffff26;background:radial-gradient(circle at 85% 20%,#8b5cf655,transparent 45%),radial-gradient(circle at 10% 90%,#22d3ee33,transparent 45%),linear-gradient(135deg,#101a33,#0a1022);animation:rise .7s both}
-.hero:after{content:"";position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(90deg,#ffffff07 0 1px,transparent 1px 70px),repeating-linear-gradient(0deg,#ffffff07 0 1px,transparent 1px 70px);mask-image:radial-gradient(circle at 70% 40%,#000,transparent 70%);-webkit-mask-image:radial-gradient(circle at 70% 40%,#000,transparent 70%)}
-.hero-in{position:relative;z-index:1;max-width:640px}.hero h1{font-size:clamp(2.5rem,7vw,4.6rem);letter-spacing:-2.5px;line-height:1;margin:.9rem 0}
-.hero em{font-style:normal;background:linear-gradient(90deg,var(--lime),var(--cy),var(--pk),var(--lime));background-size:200% auto;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 5s linear infinite}
-.hero p{color:#c4cfe8;font-size:1.12rem;max-width:520px}.eyebrow{display:inline-flex;align-items:center;gap:.5rem;padding:.3rem .85rem;border-radius:99px;background:#ffffff12;border:1px solid var(--line);font-size:.85rem;font-weight:700;color:#dfe8ff}
-.eyebrow i{width:.55rem;height:.55rem;border-radius:50%;background:var(--lime);animation:blink 1.3s infinite;box-shadow:0 0 10px var(--lime)}
-.cta{display:flex;flex-wrap:wrap;gap:.8rem;margin:1.4rem 0}.pills{display:flex;flex-wrap:wrap;gap:.5rem;list-style:none;padding:0;margin:0}.pills li{padding:.3rem .8rem;border-radius:99px;background:#ffffff10;border:1px solid var(--line);font-size:.88rem;font-weight:600}
-.orb{position:absolute;right:6%;top:50%;margin-top:-90px;width:180px;text-align:center;z-index:1}.orb span{display:block;font-size:8rem;line-height:1;animation:bounce 2.2s ease-in-out infinite;filter:drop-shadow(0 18px 30px #ff8a3d66)}.orb s{display:block;height:14px;margin:.6rem 20px 0;border-radius:50%;background:#000;filter:blur(6px);animation:squash 2.2s ease-in-out infinite}
-.marq{overflow:hidden;margin:1.2rem 0;border-block:1px solid var(--line);padding:.7rem 0;background:#ffffff08;mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent);-webkit-mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)}
-.marq div{display:flex;gap:2.5rem;width:max-content;animation:marq 28s linear infinite}.marq span{font-weight:900;letter-spacing:.14em;font-size:.95rem;color:#cfd9f3;white-space:nowrap}
-.btn,button.btn,.go{display:inline-block;background:linear-gradient(135deg,var(--lime),#7dff8a);color:#0a1200;font-weight:800;border:0;border-radius:12px;padding:.6rem 1.2rem;text-decoration:none;cursor:pointer;font:inherit;font-weight:800;box-shadow:0 8px 24px -8px #c6ff3d99;transition:transform .18s,box-shadow .18s,filter .18s}
-.btn:hover,.go:hover{transform:translateY(-3px) scale(1.03);box-shadow:0 14px 30px -8px #c6ff3dcc;filter:brightness(1.07)}.btn:active,.go:active{transform:translateY(0) scale(.98)}
-.btn.big{padding:.9rem 1.7rem;font-size:1.1rem;border-radius:15px}.pulse{animation:pulse 1.8s infinite}
-.btn.ghost{background:#ffffff0f;color:#fff;border:1px solid #ffffff44;box-shadow:none}.btn.ghost:hover{background:#ffffff1f;box-shadow:none}
-.btn.dark{background:linear-gradient(135deg,var(--vi),var(--pk));color:#fff;box-shadow:0 8px 24px -8px #8b5cf6cc}.btn.warn{background:#ff6b7a14;color:var(--red);border:1px solid #ff6b7a88;box-shadow:none}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:1.1rem}.card,.box{background:linear-gradient(160deg,#ffffff12,#ffffff06);border:1px solid var(--line);border-radius:18px;padding:1.05rem 1.15rem;color:inherit;text-decoration:none;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
-.cards .card{animation:rise .6s both;transition:transform .25s,border-color .25s,box-shadow .25s}.cards .card:nth-child(2){animation-delay:.08s}.cards .card:nth-child(3){animation-delay:.16s}.cards .card:nth-child(4){animation-delay:.24s}.cards .card:nth-child(n+5){animation-delay:.32s}
-a.card:hover{transform:translateY(-8px) rotate(-.4deg);border-color:var(--lime);box-shadow:0 22px 44px -18px #c6ff3d66}.box{margin:.8rem 0}
-.vb{height:104px;border-radius:13px;margin-bottom:.9rem;display:flex;align-items:center;justify-content:center;gap:.6rem;font-size:2.6rem;position:relative;overflow:hidden}.vb:after{content:"";position:absolute;inset:0;background:radial-gradient(circle at 20% 0,#fff5,transparent 55%)}
-.sp-Basketball{background:linear-gradient(135deg,#ff8a3d,#ff3d9a)}.sp-Badminton{background:linear-gradient(135deg,#22d3ee,#8b5cf6)}.sp-Futsal{background:linear-gradient(135deg,#12d18e,#22d3ee)}.sp-Pickleball{background:linear-gradient(135deg,#c6ff3d,#12d18e)}
-.price{color:var(--lime)}.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}.num{display:inline-grid;place-items:center;width:2.2rem;height:2.2rem;border-radius:50%;background:linear-gradient(135deg,var(--lime),var(--cy));color:#0a1200;font-weight:900;margin-bottom:.4rem}
-.tabs{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}.tabs a{padding:.4rem 1rem;border-radius:99px;border:1px solid var(--line);background:#ffffff0c;color:var(--ink);text-decoration:none;font-weight:600;transition:all .2s}.tabs a:hover{border-color:var(--lime);transform:translateY(-2px)}.tabs a.on{background:linear-gradient(135deg,var(--lime),#7dff8a);color:#0a1200;border-color:transparent;box-shadow:0 6px 20px -6px #c6ff3d99}
-.fl{padding:.75rem 1rem;border-radius:12px;margin:0 0 1rem;font-weight:700;animation:rise .4s both}.fl.ok{background:#12d18e22;color:#5df5bb;border:1px solid #12d18e66}.fl.err{background:#ff6b7a1f;color:#ff9aa5;border:1px solid #ff6b7a66}
-form.f{display:grid;gap:.8rem;max-width:440px;padding:1.5rem;background:linear-gradient(160deg,#ffffff14,#ffffff06);border:1px solid var(--line);border-radius:20px}form.inl{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}label{font-weight:700;font-size:.88rem;display:grid;gap:.3rem;color:#cdd8f0}
-input,select{font:inherit;padding:.6rem .75rem;border:1px solid #ffffff2e;border-radius:11px;background:#0a1020;color:var(--ink);min-width:0}input::placeholder{color:#66718c}
-input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--lime);outline-offset:2px;box-shadow:0 0 18px #c6ff3d55}
-.scroll{overflow-x:auto;background:#ffffff08;border:1px solid var(--line);border-radius:18px}table{border-collapse:collapse;width:100%}th,td{padding:.65rem .8rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle;font-size:.93rem}tr:last-child td{border-bottom:0}
-th{color:var(--mut);font-weight:800;text-transform:uppercase;font-size:.72rem;letter-spacing:.07em}th small{display:block;font-weight:500;text-transform:none;letter-spacing:0;font-size:.78rem}tbody tr:hover td,.grid tr:hover td{background:#ffffff08}
-.grid td,.grid th{text-align:center}.grid th:first-child{text-align:left}
-.chip{display:inline-block;min-width:80px;padding:.25rem .65rem;border-radius:99px;font:inherit;font-size:.8rem;font-weight:800;text-align:center;border:1px solid transparent;text-decoration:none;cursor:default}
-button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}button.chip:hover,a.chip:hover{transform:scale(1.08);box-shadow:0 0 18px currentColor}
-.open{background:#12d18e24;color:#4ff0b2;border-color:#12d18e66}.chip.open:before{content:"";display:inline-block;width:.42rem;height:.42rem;border-radius:50%;background:#4ff0b2;margin-right:.35rem;vertical-align:middle;animation:blink 1.4s infinite}
-.pending,.pend{background:#ffc93c1f;color:#ffd666;border-color:#ffc93c66}.booked{background:#ffffff14;color:#aab4cf;border-color:#ffffff22}.paid{background:#12d18e24;color:#4ff0b2;border-color:#12d18e66}
-.closed,.expired,.failed{background:#ff6b7a1c;color:#ff9aa5;border-color:#ff6b7a55}.past{background:#ffffff08;color:#667290;border-color:transparent}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.9rem}.stat b{display:block;font-size:1.8rem;letter-spacing:-1px;background:linear-gradient(90deg,var(--lime),var(--cy));-webkit-background-clip:text;background-clip:text;color:transparent}
-.slots{display:flex;flex-wrap:wrap;gap:.5rem;margin:.5rem 0 1rem}.slots form{margin:0}.slots .chip{min-width:92px;padding:.4rem .7rem}
-.row{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap;margin:.6rem 0}.sm{padding:.3rem .8rem;font-size:.85rem}
-.bar{height:9px;border-radius:9px;background:#ffffff14;overflow:hidden;margin:.6rem 0 .9rem}.bar span{display:block;height:100%;border-radius:9px;background:linear-gradient(90deg,var(--lime),var(--cy))}
-.vhead{border-radius:20px;padding:1.4rem 1.5rem;margin-bottom:1rem;position:relative;overflow:hidden}.vhead h1,.vhead p{position:relative;z-index:1;color:#fff;text-shadow:0 2px 14px #0007;margin:.2rem 0}.vhead .big{position:absolute;right:1.2rem;top:50%;transform:translateY(-50%);font-size:5rem;opacity:.35}
-.auth{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.9fr);gap:1.6rem;align-items:stretch;animation:rise .5s both}.auth .f{max-width:none}
-.auth-side{border-radius:22px;padding:2rem;position:relative;overflow:hidden;color:#fff}.auth-side .big{position:absolute;right:-.5rem;bottom:-1rem;font-size:5rem;opacity:.3;letter-spacing:-.5rem}
-.auth-side h2{margin:0 0 1rem;font-size:1.8rem;text-shadow:0 2px 14px #0006}.auth-side ul{list-style:none;padding:0;margin:0;display:grid;gap:.7rem;font-weight:700;position:relative}
-.auth-side li{background:#0003;border:1px solid #fff3;border-radius:12px;padding:.6rem .8rem;backdrop-filter:blur(6px)}
-.roles{border:0;padding:0;margin:0;display:grid;grid-template-columns:1fr 1fr;gap:.6rem}.roles legend{font-weight:700;font-size:.88rem;color:#cdd8f0;margin-bottom:.3rem}
-.role{display:block;cursor:pointer}.role input{position:absolute;opacity:0;pointer-events:none}
-.role span{display:grid;gap:.15rem;height:100%;padding:.8rem;border-radius:14px;border:1px solid #ffffff2e;background:#0a1020;font-size:1.5rem;transition:border-color .2s,box-shadow .2s,transform .2s}
-.stepper{display:flex;flex-wrap:wrap;gap:.5rem;list-style:none;padding:0;margin:0 0 1.2rem;counter-reset:s}
-.stepper li{display:flex;align-items:center;gap:.5rem;padding:.35rem .9rem .35rem .35rem;border-radius:99px;border:1px solid var(--line);background:#ffffff0a;color:var(--mut);font-weight:700;font-size:.88rem}
-.stepper i{display:inline-grid;place-items:center;width:1.7rem;height:1.7rem;border-radius:50%;background:#ffffff14;font-style:normal;font-weight:900}
-.stepper li.on{color:var(--ink);border-color:var(--lime)}.stepper li.on i{background:linear-gradient(135deg,var(--lime),var(--cy));color:#0a1200}
-.stepper li.done{color:#4ff0b2}.stepper li.done i{background:#12d18e33;color:#4ff0b2}
-.paygrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:1rem;align-items:start}.paygrid .box{margin:0}
-.receipt{border-style:dashed;position:relative}.receipt .ref{font:800 1.3rem ui-monospace,Consolas,monospace;letter-spacing:.08em;margin:0 0 .6rem;color:var(--lime)}
-.sum{display:grid;grid-template-columns:1fr auto;gap:.45rem 1rem;margin:1rem 0;padding:.9rem 0;border-block:1px dashed var(--line)}.sum dt{color:var(--mut)}.sum dd{margin:0;text-align:right}.sum dd b{font-size:1.3rem}
-.hold{height:8px;border-radius:8px;background:#ffffff14;overflow:hidden;margin:.2rem 0 1rem}.hold span{display:block;height:100%;background:linear-gradient(90deg,#ffd666,var(--or));animation:drain linear forwards}
+body{margin:0;font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);min-height:100vh}
 @keyframes drain{to{width:0}}
-.paybtns{display:grid;gap:.6rem}.paybtns .btn{width:100%;text-align:center}
-.notes{list-style:none;padding:0;margin:.4rem 0 0;display:grid;gap:.4rem}.notes li{display:flex;justify-content:space-between;gap:1rem;padding:.55rem .75rem;border-radius:11px;background:#ffffff08;border-left:3px solid var(--cy)}
-.notes small{white-space:nowrap}
-.warnfl{background:#ffc93c1a;color:#ffd666;border:1px solid #ffc93c66;margin-top:1rem}.warnfl a{color:#fff}
-.panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem;margin-top:2rem}.panel h3{margin-bottom:.8rem}.panel .inl label{flex:1 1 140px}
-.when{display:inline-block;font-size:.8rem;font-weight:800;padding:.2rem .6rem;border-radius:8px;background:#ffffff12;margin-bottom:.4rem}
-.grid th:first-child{position:sticky;left:0;z-index:1;background:#0c1324}
-@media(max-width:760px){.paygrid{grid-template-columns:1fr}.notes li{flex-direction:column;gap:.1rem}}
-@media(max-width:600px){header nav{flex-wrap:nowrap;overflow-x:auto;width:100%;padding-bottom:.2rem}nav a,nav .who{white-space:nowrap}}
-.skip{position:absolute;left:-999px;top:.5rem;z-index:99;background:var(--lime);color:#0a1200;padding:.5rem 1rem;border-radius:10px;font-weight:800}
-.skip:focus{left:.5rem}
-.owner-cta{display:flex;flex-wrap:wrap;gap:1rem 2rem;align-items:center;justify-content:space-between;margin-top:2.4rem;padding:1.6rem;
-  background:radial-gradient(circle at 100% 0,#8b5cf633,transparent 50%),linear-gradient(160deg,#ffffff12,#ffffff06)}
-.owner-cta h2{margin:0 0 .4rem}.owner-cta p{margin:0;max-width:560px}
-.faq{display:grid;gap:.6rem}.faq details{background:#ffffff0a;border:1px solid var(--line);border-radius:14px;padding:.2rem 1rem;transition:border-color .2s}
-.faq details[open]{border-color:#c6ff3d66}.faq summary{cursor:pointer;font-weight:700;padding:.7rem 0;list-style:none}
-.faq summary::-webkit-details-marker{display:none}.faq summary:after{content:"+";float:right;color:var(--lime);font-weight:900}
-.faq details[open] summary:after{content:"2"}.faq p{margin:0 0 .9rem;color:#c4cfe8}
+a{color:var(--acc2);text-underline-offset:2px}a:hover{color:var(--acc)}
+.ic{width:1.15em;height:1.15em;vertical-align:-.18em;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+
+/* header + footer */
+header{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;justify-content:space-between;padding:.7rem 1.2rem;background:#000;border-bottom:2px solid var(--acc)}
+.brand{display:flex;align-items:center;gap:.4rem;font:700 1.45rem var(--hd);letter-spacing:-.3px;text-decoration:none;color:var(--ink)}.brand b{color:var(--acc)}.brand .ic{color:var(--acc);width:1.4rem;height:1.4rem}
+nav{display:flex;flex-wrap:wrap;gap:.4rem 1.2rem;align-items:center}
+nav a,nav button{color:var(--ink);text-decoration:none;background:none;border:0;font:inherit;font-weight:600;cursor:pointer;padding:0}nav a:hover,nav button:hover{color:var(--acc)}
+nav .who{color:var(--mut);font-size:.9rem}nav a.btn{color:#fff;padding:.35rem .95rem}
+main{max-width:1100px;margin:0 auto;padding:1.6rem 1rem 3rem}
+footer{text-align:center;color:var(--mut);font-size:.85rem;padding:2rem 1rem;border-top:1px solid var(--line);background:#000}
+.fnav{justify-content:center;margin-bottom:.6rem}.fnav a{color:var(--ink)}footer p{margin:0}.fsm{font-size:.75rem;margin-top:.3rem!important}
+.skip{position:absolute;left:-999px;top:.5rem;z-index:99;background:var(--acc);color:#fff;padding:.5rem 1rem;border-radius:6px;font-weight:700}.skip:focus{left:.5rem}
+
+/* type */
+h1,h2,h3{font-family:var(--hd);font-weight:700;letter-spacing:-.2px}
+h1{font-size:2.1rem;margin:.2rem 0 .6rem;line-height:1.1}h2{margin:2.4rem 0 .8rem;font-size:1.5rem}h3{margin:.2rem 0;font-size:1.15rem}
+.mut,small{color:var(--mut)}.price{color:var(--acc2);font-weight:700}
+.eyebrow{display:inline-block;margin:0;font:700 .78rem var(--hd);text-transform:uppercase;letter-spacing:.12em;color:var(--acc2)}
+
+/* hero: plain sheet with a half-court drawn in lines */
+.hero{position:relative;overflow:hidden;border:1px solid var(--line2);border-radius:12px;padding:3rem 2rem;margin-bottom:1.4rem;background:var(--paper)}
+.hero:before,.hero:after{content:"";position:absolute;pointer-events:none;border:2px solid var(--acc);opacity:.22}
+.hero:before{right:-120px;top:50%;width:360px;height:360px;margin-top:-180px;border-radius:50%}
+.hero:after{right:-2px;top:50%;width:150px;height:220px;margin-top:-110px;border-right:0}
+.hero-in{position:relative;z-index:1;max-width:760px}.hero h1{font-size:clamp(2.3rem,6vw,3.8rem);line-height:1.02;margin:.6rem 0 .9rem}
+.hero em{font-style:normal;color:var(--acc)}.hero p{color:var(--mut);font-size:1.1rem;max-width:540px}
+.cta{display:flex;flex-wrap:wrap;gap:.7rem;margin:1.4rem 0}
+.pills{display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;list-style:none;padding:0;margin:0;font-weight:600;font-size:.92rem}.pills li:before{content:"\\2713  ";color:var(--ok);font-weight:900}
+
+/* buttons */
+.btn,button.btn,.go{display:inline-block;background:var(--acc);color:#fff;border:1px solid var(--acc);border-radius:8px;padding:.6rem 1.15rem;text-decoration:none;cursor:pointer;font:inherit;font-weight:700;transition:background .15s}
+.btn:hover,.go:hover{background:var(--acc2);border-color:var(--acc2);color:#fff}
+.btn.big{padding:.85rem 1.5rem;font-size:1.05rem}
+.btn.ghost{background:transparent;color:var(--ink);border-color:var(--ink)}.btn.ghost:hover{background:var(--ink);color:#111}
+.btn.dark{background:var(--ink);border-color:var(--ink);color:#111}.btn.dark:hover{background:#fff;color:#000}
+.btn.warn{background:transparent;color:var(--red);border-color:var(--red)}.btn.warn:hover{background:var(--redbg)}
+.sm,.btn.sm,.go.sm{padding:.3rem .75rem;font-size:.85rem}
+
+/* surfaces */
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:1rem}
+.card,.box{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:1rem 1.15rem;color:inherit;text-decoration:none}.box{margin:.8rem 0}
+a.card{transition:border-color .15s}a.card:hover{border-color:var(--ink)}a.card:hover h3{color:var(--acc)}
+.vb{height:92px;border-radius:6px;margin-bottom:.9rem;display:flex;align-items:center;justify-content:center;gap:.8rem;color:#fff}.vb .ic{width:2.4rem;height:2.4rem;stroke-width:1.4}
+.sp-Basketball{background:#c9581f}.sp-Badminton{background:#2f6f8f}.sp-Futsal{background:#2e7d4f}.sp-Pickleball{background:#8a6d1f}
+.vhead{border-radius:10px;padding:1.3rem 1.5rem;margin-bottom:1rem;position:relative;overflow:hidden;color:#fff}.vhead h1,.vhead p{position:relative;margin:.2rem 0}
+.vhead .big{position:absolute;right:1.2rem;top:50%;transform:translateY(-50%);opacity:.35}.vhead .big .ic{width:5rem;height:5rem;stroke-width:1.2}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem 2rem}.steps>div{border-left:2px solid var(--acc);padding:.2rem 0 .2rem 1rem}.steps p{margin:.3rem 0 0}
+.hero-stats{position:relative;z-index:1;display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin:2.2rem 0 0;padding-top:1.2rem;border-top:1px solid var(--line)}
+.hero-stats dt{font:700 .72rem var(--hd);text-transform:uppercase;letter-spacing:.1em;color:var(--mut)}.hero-stats dd{margin:.1rem 0 0;font:700 1.7rem var(--hd)}
+.pagehead{display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;align-items:end;justify-content:space-between;margin-bottom:.6rem}.pagehead .cta{margin:0 0 .6rem}.pagehead h1{margin-bottom:.4rem}
+.num{display:inline-grid;place-items:center;width:2rem;height:2rem;border-radius:50%;border:2px solid var(--acc);color:var(--acc);font:700 1rem var(--hd);margin-bottom:.4rem}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.8rem}.stat{margin:0}.stat b{display:block;font:700 1.9rem var(--hd);color:var(--ink)}
+.tabs{display:flex;gap:.4rem;flex-wrap:wrap;margin:1rem 0}.tabs a{display:inline-flex;align-items:center;gap:.35rem;padding:.35rem .9rem;border-radius:6px;border:1px solid var(--line2);background:var(--paper);color:var(--ink);text-decoration:none;font-weight:600}
+.tabs a:hover{border-color:var(--ink)}.tabs a.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.fl{padding:.7rem 1rem;border-radius:8px;margin:0 0 1rem;font-weight:600;border:1px solid}.fl.ok{background:var(--okbg);color:var(--ok)}.fl.err{background:var(--redbg);color:var(--red)}
+.warnfl{background:var(--ambbg);color:var(--amb);margin-top:1rem}.warnfl a{color:var(--ink)}
+.bar{height:8px;border-radius:4px;background:var(--line);overflow:hidden;margin:.6rem 0 .9rem}.bar span{display:block;height:100%;background:var(--acc)}
+
+/* forms */
+form.f{display:grid;gap:.8rem;max-width:440px;padding:1.4rem;background:var(--paper);border:1px solid var(--line);border-radius:10px}
+form.inl{display:flex;flex-wrap:wrap;gap:.6rem;align-items:end}label{font-weight:600;font-size:.88rem;display:grid;gap:.3rem}
+input,select{font:inherit;padding:.55rem .7rem;border:1px solid var(--line2);border-radius:6px;background:var(--field);color:var(--ink);min-width:0}input::placeholder{color:#6f6a62}
+input:focus,select:focus,button:focus-visible,a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.row{display:flex;gap:.6rem;align-items:end;flex-wrap:wrap;margin:.6rem 0}.search label{flex:1 1 200px}
+
+/* tables + the court sheet */
+.scroll{overflow-x:auto;background:var(--paper);border:1px solid var(--line);border-radius:10px}
+table{border-collapse:collapse;width:100%}th,td{padding:.6rem .8rem;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle;font-size:.93rem}tr:last-child td{border-bottom:0}
+th{color:var(--mut);font:700 .75rem var(--hd);text-transform:uppercase;letter-spacing:.08em}th small{display:block;font:500 .78rem system-ui,sans-serif;text-transform:none;letter-spacing:0}
+tbody tr:hover td{background:#1c1c1c}
+.grid tr:first-child th{border-bottom:2px solid var(--ink);color:var(--ink)}
+.grid td,.grid th{text-align:center;border-right:1px solid var(--line)}.grid td:last-child,.grid th:last-child{border-right:0}
+.grid th:first-child{text-align:left;font:600 .85rem var(--mono);letter-spacing:0;text-transform:none;color:var(--ink);position:sticky;left:0;z-index:1;background:var(--paper)}
+.grid td{padding:.35rem}.grid th:first-child{white-space:nowrap}.grid .chip{display:block;width:100%;min-width:90px;border-radius:4px}
+.chip{display:inline-block;min-width:80px;padding:.25rem .6rem;border-radius:5px;font:inherit;font-size:.8rem;font-weight:700;text-align:center;border:1px solid transparent;text-decoration:none;cursor:default}
+button.chip,a.chip{cursor:pointer}button.chip:hover,a.chip:hover{background:var(--ok);color:#fff}
+.open{background:var(--okbg);color:var(--ok);border-color:#24583d}
+.pending,.pend{background:var(--ambbg);color:var(--amb);border-color:#5c4518}
+.booked{background:repeating-linear-gradient(135deg,#202020 0 6px,#262626 6px 12px);color:#8d877d;border-color:var(--line2)}
+.paid{background:var(--okbg);color:var(--ok);border-color:#24583d}
+.closed,.expired,.failed{background:var(--redbg);color:var(--red);border-color:#5e2620}
+.past{background:transparent;color:#4d4943;border-color:transparent}
+.slots{display:flex;flex-wrap:wrap;gap:.4rem;margin:.4rem 0 1rem}.slots form{margin:0}.slots .chip{min-width:88px;padding:.4rem .6rem;font-family:var(--mono)}
+.part{margin:.6rem 0 .1rem;font:700 .75rem var(--hd);color:var(--mut);text-transform:uppercase;letter-spacing:.1em}
 .legend{display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;list-style:none;padding:0;margin:.8rem 0;font-size:.85rem;color:var(--mut)}.legend .chip{min-width:70px;margin-right:.3rem}
-.tip{border-left:3px solid var(--lime);font-size:.92rem}
-.teams{margin:0 0 .8rem;font-size:.9rem}.teams summary{cursor:pointer;font-weight:700;color:var(--cy)}.teams ol{margin:.4rem 0 0;padding-left:1.3rem}
-.done-pg{max-width:560px;margin:0 auto;text-align:center}.done-pg .receipt{text-align:left}.done-pg .cta{justify-content:center}
-.tick{display:inline-grid;place-items:center;width:4rem;height:4rem;margin:0;border-radius:50%;background:#12d18e2a;color:#4ff0b2;font-size:2rem;font-weight:900}
-.search label{flex:1 1 200px}
-.howliga{display:flex;flex-wrap:wrap;gap:.4rem 1.6rem;padding-left:1.2rem;margin:0 0 1.2rem;color:var(--mut);font-weight:600}
-.part{margin:.6rem 0 .1rem;font-size:.8rem;font-weight:800;color:var(--mut);text-transform:uppercase;letter-spacing:.06em}
 .empty{text-align:center!important;padding:1.6rem!important;color:var(--mut)}
-.role-admin{background:#8b5cf62a;color:#c4b5fd;border-color:#8b5cf666}.role-owner{background:#22d3ee1f;color:#67e8f9;border-color:#22d3ee55}
-.role-captain{background:#ff8a3d1f;color:#ffb27a;border-color:#ff8a3d55}
-@media print{.noprint,.cta,form{display:none!important}}
-@media print{body:before,body:after,header,footer,.stepper,.paybtns,.hold{display:none!important}
-  body{background:#fff;color:#000}.box,.receipt{background:none;border-color:#999;color:#000}.mut,small,.sum dt{color:#444}.receipt .ref{color:#000}}
-.fnav{justify-content:center;margin-bottom:.6rem}.fnav a{color:#cdd8f0}footer p{margin:0}
-.fsm{font-size:.75rem;opacity:.7;margin-top:.3rem!important}
-.errpg{text-align:center;padding:2rem 0}.errpg .orb{position:static;margin:0 auto 1rem}.errpg .cta{justify-content:center}.errpg h1{font-size:2.6rem}
-.terms{margin:0;font-size:.8rem;color:var(--mut)}.auth-note{position:relative;margin:1.2rem 0 0;font-size:.85rem;opacity:.85}
-.role b{font-size:.95rem}.role small{font-size:.78rem;font-weight:500}.role:hover span{transform:translateY(-2px)}
-.role input:checked+span{border-color:var(--lime);box-shadow:0 0 0 1px var(--lime),0 10px 26px -12px #c6ff3d99;background:#c6ff3d10}.role input:focus-visible+span{outline:2px solid var(--lime);outline-offset:2px}
-@media(max-width:760px){.auth-note{display:none}}
-@media(max-width:760px){.auth{grid-template-columns:1fr}.auth-side{order:-1;padding:1.3rem}.auth-side ul{display:none}.auth-side h2{margin:0}}
-@media(max-width:600px){.hero{padding:2.2rem 1.2rem}.orb{display:none}}
+.role-admin{background:#1f1a2b;color:#b7a2ea;border-color:#3e3360}.role-owner{background:#13222a;color:#7cc0de;border-color:#28485a}.role-captain{background:var(--accbg);color:var(--acc2);border-color:#5a2e17}
+
+/* page parts */
+.auth{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,.9fr);gap:1.6rem;align-items:stretch}.auth .f{max-width:none}
+.auth-side{border-radius:10px;padding:2rem;position:relative;overflow:hidden;color:#fff}.auth-side .big{display:flex;gap:.6rem;position:absolute;right:1rem;bottom:1rem;opacity:.35}.auth-side .big .ic{width:2.4rem;height:2.4rem}
+.auth-side h2{margin:0 0 1rem;font-size:1.8rem}.auth-side ul{list-style:none;padding:0;margin:0;display:grid;gap:.6rem;font-weight:600}
+.auth-side li{border-top:1px solid #ffffff55;padding-top:.6rem}.auth-note{position:relative;margin:1.2rem 0 0;font-size:.85rem;opacity:.85}
+.terms{margin:0;font-size:.8rem;color:var(--mut)}
+.roles{border:0;padding:0;margin:0;display:grid;grid-template-columns:1fr 1fr;gap:.6rem}.roles legend{font-weight:600;font-size:.88rem;margin-bottom:.3rem}
+.role{display:block;cursor:pointer}.role input{position:absolute;opacity:0;pointer-events:none}
+.role span{display:grid;gap:.15rem;height:100%;padding:.8rem;border-radius:8px;border:1px solid var(--line2);background:var(--field)}.role .ic{width:1.6rem;height:1.6rem;color:var(--acc)}
+.role b{font-size:.95rem}.role small{font-size:.78rem}.role:hover span{border-color:var(--ink)}
+.role input:checked+span{border:2px solid var(--acc);padding:calc(.8rem - 1px);background:var(--accbg)}.role input:focus-visible+span{outline:2px solid var(--acc);outline-offset:2px}
+.stepper{display:flex;flex-wrap:wrap;gap:.3rem 1.6rem;list-style:none;padding:0 0 .8rem;margin:0 0 1.2rem;border-bottom:1px solid var(--line)}
+.stepper li{display:flex;align-items:center;gap:.5rem;color:var(--mut);font-weight:600;font-size:.9rem}
+.stepper i{display:inline-grid;place-items:center;width:1.6rem;height:1.6rem;border-radius:50%;border:1.5px solid var(--line2);font:700 .85rem var(--hd)}
+.stepper li.on{color:var(--ink)}.stepper li.on i{background:var(--acc);border-color:var(--acc);color:#fff}.stepper li.done{color:var(--ok)}.stepper li.done i{border-color:var(--ok)}
+.paygrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:1rem;align-items:start}.paygrid .box{margin:0}
+.receipt{border:1px dashed var(--line2);background:var(--paper)}.receipt .ref{font:700 1.3rem var(--mono);letter-spacing:.06em;margin:0 0 .6rem}
+.sum{display:grid;grid-template-columns:1fr auto;gap:.45rem 1rem;margin:1rem 0;padding:.9rem 0;border-block:1px dashed var(--line2)}.sum dt{color:var(--mut)}.sum dd{margin:0;text-align:right}.sum dd b{font-size:1.3rem}
+.hold{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin:.2rem 0 1rem}.hold span{display:block;height:100%;background:var(--amb);animation:drain linear forwards}
+.paybtns{display:grid;gap:.6rem}.paybtns .btn{width:100%;text-align:center}
+.notes{list-style:none;padding:0;margin:.4rem 0 0;display:grid;gap:.1rem}.notes li{display:flex;justify-content:space-between;gap:1rem;padding:.5rem 0;border-bottom:1px solid var(--line)}.notes li:last-child{border-bottom:0}.notes small{white-space:nowrap}
+.panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1rem;margin-top:2rem}.panel h3{margin-bottom:.8rem}.panel .inl label{flex:1 1 140px}
+.court-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end;padding:.6rem 0;border-bottom:1px solid var(--line)}.court-row:last-of-type{border-bottom:0}.court-row .inl{flex:1}.court-row .inl label{flex:1 1 120px}
+.when{display:inline-block;font:600 .8rem var(--mono);padding:.15rem .5rem;border-radius:4px;background:var(--accbg);color:var(--acc2);margin-bottom:.4rem}
+.tip{border-left:3px solid var(--acc);font-size:.92rem}
+.teams{margin:0 0 .8rem;font-size:.9rem}.teams summary{cursor:pointer;font-weight:600;color:var(--acc2)}.teams ol{margin:.4rem 0 0;padding-left:1.3rem}
+.howliga{display:flex;flex-wrap:wrap;gap:.4rem 1.6rem;padding-left:1.2rem;margin:0 0 1.2rem;color:var(--mut);font-weight:600}
+.owner-cta{display:flex;flex-wrap:wrap;gap:1rem 2rem;align-items:center;justify-content:space-between;margin-top:2.4rem;padding:1.6rem;border-left:4px solid var(--acc)}
+.owner-cta h2{margin:0 0 .4rem}.owner-cta p{margin:0;max-width:560px}
+.faq{display:grid;gap:0;border-top:1px solid var(--line)}.faq details{border-bottom:1px solid var(--line);padding:0 .2rem}
+.faq summary{cursor:pointer;font-weight:600;padding:.8rem 0;list-style:none}.faq summary::-webkit-details-marker{display:none}
+.faq summary:after{content:"+";float:right;color:var(--acc);font-weight:700}.faq details[open] summary:after{content:"\\2212"}.faq p{margin:0 0 .9rem;color:var(--mut)}
+.done-pg{max-width:560px;margin:0 auto;text-align:center}.done-pg .receipt{text-align:left}.done-pg .cta{justify-content:center}
+.tick{display:inline-grid;place-items:center;width:3.6rem;height:3.6rem;margin:0;border-radius:50%;background:var(--okbg);color:var(--ok);font-size:1.8rem;font-weight:900}
+.errpg{text-align:center;padding:3rem 0}.errpg .cta{justify-content:center}.errpg h1{font-size:2.6rem}.errpg .big .ic{width:4rem;height:4rem;color:var(--acc)}
+
+@media(max-width:760px){.auth{grid-template-columns:1fr}.auth-side{order:-1;padding:1.3rem}.auth-side ul,.auth-note{display:none}.auth-side h2{margin:0}
+  .paygrid{grid-template-columns:1fr}.notes li{flex-direction:column;gap:.1rem}}
+@media(max-width:600px){
+  header{padding:.6rem .9rem}header nav{width:100%;gap:.3rem 1rem;font-size:.92rem}nav .who{display:none}nav a.btn{margin-left:auto}
+  main{padding:1.1rem .8rem 2.4rem}h1{font-size:1.7rem}h2{font-size:1.3rem;margin-top:2rem}
+  .hero{padding:1.7rem 1.1rem}.hero:before,.hero:after{display:none}.hero h1{font-size:2.15rem}.hero p{font-size:1rem}
+  .hero-stats{grid-template-columns:repeat(2,1fr);margin-top:1.6rem}.hero-stats dd{font-size:1.4rem}
+  .cta .btn,.owner-cta .btn,.pagehead .cta{flex:1 1 100%;text-align:center}.pagehead .cta{display:flex;gap:.5rem}.pagehead .cta .btn{flex:1}
+  .btn.big{padding:.75rem 1rem;font-size:1rem}
+  form.inl label,.panel .inl label,.court-row .inl label{flex:1 1 100%}.row label{flex:1 1 170px}.nophone{display:none}form.inl>button,.search button{width:100%}
+  .tabs{flex-wrap:nowrap;overflow-x:auto;padding-bottom:.3rem;scrollbar-width:none}.tabs a{white-space:nowrap}
+  .slots{display:grid;grid-template-columns:repeat(3,1fr)}.slots .chip,.slots form button{width:100%;min-width:0;padding:.55rem .2rem}
+  .grid .chip{min-width:64px;font-size:.75rem;padding:.45rem .2rem}th,td{padding:.5rem .55rem;font-size:.86rem}
+  .stats{grid-template-columns:repeat(2,1fr);gap:.6rem}.stat b{font-size:1.45rem}
+  .vhead{padding:1.1rem}.vhead .big{display:none}.stepper{gap:.3rem 1rem}.stepper li{font-size:.8rem}
+  .panels{grid-template-columns:1fr}.court-row form:last-child{width:100%}.court-row form:last-child .btn{width:100%}
+  .legend{gap:.4rem .9rem;font-size:.8rem}.owner-cta{padding:1.2rem}}
+@media print{:root{--bg:#fff;--paper:#fff;--ink:#000;--mut:#444;--line:#bbb;--line2:#999;--field:#fff}.noprint,.cta,form,header,footer,.stepper,.paybtns,.hold{display:none!important}body{background:#fff}.box,.receipt,.scroll{border-color:#999}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
 T = {}
-T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a13">
+T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#000000">
 <title>{% block t %}PlayCourt{% endblock %} | PlayCourt</title><style>""" + CSS + """</style></head><body>
-<a class="skip" href="#main">Skip to content</a>
-<header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a><nav>
+<a class="skip" href="#main">Skip to content</a>""" + ICONS + """
+<header><a class="brand" href="{{ url_for('home') }}">{{ ICON.Basketball }}<span>Play<b>Court</b></span></a><nav>
 <a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}">Venues</a><a href="{{ url_for('ligas') }}">Ligas</a>
 {% if user %}<a href="{{ url_for('dash') }}">{{ 'Admin' if user.role=='admin' else 'Dashboard' }}</a><span class="who">{{ user.name }}</span>
 <form method="post" action="{{ url_for('logout') }}" style="display:inline">{{ csrf() }}<button>Log out</button></form>
@@ -610,34 +703,33 @@ T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><
 <main id="main">{% for c,m in get_flashed_messages(with_categories=true) %}<p class="fl {{ c }}" role="status">{{ m }}</p>{% endfor %}{% block c %}{% endblock %}</main>
 <footer><nav class="fnav"><a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}#venues">Venues</a>
 <a href="{{ url_for('ligas') }}">Ligas</a>{% if not user %}<a href="{{ url_for('register') }}">List your venue</a>{% endif %}</nav>
-<p>&#127942; PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</p>
+<p>PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</p>
 <p class="fsm">IT Elective 2 final project &middot; Built with Flask and SQLite</p></footer></body></html>"""
 T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
-<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div><p class="eyebrow">Error {{ code }}</p>
+<p class="big" aria-hidden="true">{{ ICON.Basketball }}</p><p class="eyebrow">Error {{ code }}</p>
 <h1>{{ 'Out of bounds!' if code==404 else name }}</h1><p class="mut">{{ msg }}</p>
 <p class="cta"><a class="btn" href="{{ url_for('home') }}">Back home</a><a class="btn ghost" href="{{ url_for('play') }}">Book a court</a></p>
 {% if code==403 and not user %}<p class="mut"><a href="{{ url_for('login') }}">Log in</a> to continue.</p>{% endif %}</section>{% endblock %}"""
 T["home.html"] = """{% extends "base.html" %}{% block c %}
-<section class="hero"><div class="hero-in"><span class="eyebrow"><i></i> Tagum City &middot; live court calendars</span>
-<h1>Book the court.<br><em>Own the game.</em></h1>
-<p>Reserve basketball, badminton, futsal and pickleball courts in seconds and register your team in local ligas. Live calendars, instant slot lock, zero double bookings.</p>
-<div class="cta"><a class="btn big pulse" href="{{ url_for('play') }}">Book a court now</a><a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
-<ul class="pills"><li>&#9889; Slot locks instantly</li><li>&#128274; No double bookings</li><li>&#128184; Just a {{ DEPOSIT }}% deposit</li></ul></div>
-<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div></section>
-<div class="marq" aria-hidden="true"><div>{% for i in range(4) %}{% for s in SPORTS %}<span>{{ ICON[s] }} {{ s|upper }}</span>{% endfor %}<span>&#127942; LIGAS</span><span>&#128197; LIVE CALENDARS</span>{% endfor %}</div></div>
-<div class="stats"><div class="box stat"><b>{{ stats.venues }}</b><small>Venues</small></div><div class="box stat"><b>{{ stats.courts }}</b><small>Courts</small></div><div class="box stat"><b>{{ stats.ligas }}</b><small>Upcoming ligas</small></div><div class="box stat"><b>{{ HOLD }} min</b><small>Slot hold while you pay</small></div></div>
-<h2>How it works</h2><div class="steps"><div class="card"><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
-<div class="card"><span class="num">2</span><h3>Lock your slot</h3><p class="mut">Pay a {{ DEPOSIT }}% deposit within {{ HOLD }} minutes and it is yours.</p></div>
-<div class="card"><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
+<section class="hero"><div class="hero-in"><p class="eyebrow">Tagum City courts</p>
+<h1>Naa pa'y bakante?<br><em>Check here, not by text.</em></h1>
+<p>See which hours are free at basketball, badminton, futsal and pickleball courts in Tagum, pay a {{ DEPOSIT }}% deposit, and the slot is yours. No more waiting for the caretaker to reply.</p>
+<div class="cta"><a class="btn big" href="{{ url_for('play') }}">Book a court now</a><a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
+<ul class="pills"><li>Slot locks when you reserve</li><li>No double bookings</li><li>Only a {{ DEPOSIT }}% deposit</li></ul></div>
+<dl class="hero-stats"><div><dt>Venues</dt><dd>{{ stats.venues }}</dd></div><div><dt>Courts</dt><dd>{{ stats.courts }}</dd></div>
+<div><dt>Upcoming ligas</dt><dd>{{ stats.ligas }}</dd></div><div><dt>Slot hold</dt><dd>{{ HOLD }} min</dd></div></dl></section>
 <h2 id="venues">Find a venue</h2>
-<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">&#10024; All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
+<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
 <form class="row search" method="get" action="{{ url_for('home') }}#venues">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
   <label>Venue or barangay<input type="search" name="q" value="{{ find }}" maxlength="60" placeholder="e.g. Apokon, Visayan Village"></label>
   <label>Max price per hour (PHP)<input type="number" name="max" min="1" value="{{ mx or '' }}" placeholder="Any"></label>
   <button class="go">Search</button>{% if find or mx %}<a href="{{ url_for('home', sport=sport) }}#venues">Clear</a>{% endif %}
 </form>
-<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
+<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
 {% else %}<p class="mut">{{ 'No venues match your search. Try another barangay or a higher price.' if find or mx else 'No venues listed yet.' }}</p>{% endfor %}</div>
+<h2>How it works</h2><div class="steps"><div><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
+<div><span class="num">2</span><h3>Lock your slot</h3><p class="mut">Pay a {{ DEPOSIT }}% deposit within {{ HOLD }} minutes and it is yours.</p></div>
+<div><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
 <section class="owner-cta box">
   <div>
     <h2>Own a court in Tagum?</h2>
@@ -664,10 +756,10 @@ T["auth_side.html"] = """<aside class="auth-side sp-Basketball" aria-hidden="tru
   <span class="big">{% for s in SPORTS %}{{ ICON[s] }}{% endfor %}</span>
   <h2>Your court, your time.</h2>
   <ul>
-    <li>&#9889; Live calendars for every venue</li>
-    <li>&#128274; Slots lock the moment you reserve</li>
-    <li>&#127942; Join local ligas with one form</li>
-    <li>&#128184; Only a {{ DEPOSIT }}% deposit to confirm</li>
+    <li>Live calendars for every venue</li>
+    <li>Slots lock the moment you reserve</li>
+    <li>Join local ligas with one form</li>
+    <li>Only a {{ DEPOSIT }}% deposit to confirm</li>
   </ul>
   <p class="auth-note">Made for courts in Tagum City.</p>
 </aside>"""
@@ -680,8 +772,8 @@ T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock
     <p class="mut">Free to join. Pick how you will use PlayCourt.</p>
     <form class="f" method="post">{{ csrf() }}
       <fieldset class="roles"><legend>I am a</legend>
-        <label class="role"><input type="radio" name="role" value="captain" checked><span>&#127936;<b>Team captain</b><small>Book courts and join ligas</small></span></label>
-        <label class="role"><input type="radio" name="role" value="owner"><span>&#127967;<b>Venue owner</b><small>List courts and manage slots</small></span></label>
+        <label class="role"><input type="radio" name="role" value="captain" checked><span>{{ ICON.Basketball }}<b>Team captain</b><small>Book courts and join ligas</small></span></label>
+        <label class="role"><input type="radio" name="role" value="owner"><span>{{ ICON.Futsal }}<b>Venue owner</b><small>List courts and manage slots</small></span></label>
       </fieldset>
       <label>Full name<input name="name" required maxlength="60" autocomplete="name" placeholder="Juan Dela Cruz"></label>
       <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
@@ -709,18 +801,21 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
   {% include "auth_side.html" %}
 </div>{% endblock %}"""
 T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblock %}{% block c %}
-<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p></div>
+<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>{{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p></div>
 <form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
 <label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
 {% if next %}<a class="btn ghost sm" href="?day={{ next }}">Next day &rarr;</a>{% endif %}</form>
+{% if mine %}<form class="row noprint" method="post" action="{{ url_for('toggle_day', id=v.id) }}">{{ csrf() }}<input type="hidden" name="day" value="{{ day }}">
+  <button class="btn warn sm" name="action" value="close">Close all free slots this day</button>
+  <button class="btn ghost sm" name="action" value="open">Reopen closed slots this day</button></form>{% endif %}
 <ul class="legend">
   <li><span class="chip open">Open</span> free to book</li>
   <li><span class="chip pending">Pending</span> someone is paying</li>
   <li><span class="chip booked">Booked</span> taken</li>
   <li><span class="chip closed">Closed</span> not available</li>
 </ul>
-{% if mine %}<p class="box tip">&#128161; Tap an <b>Open</b> slot to close it (for repairs or private games), and a <b>Closed</b> slot to open it again.</p>
-{% elif user and user.role == 'captain' %}<p class="box tip">&#128161; Tap <b>Book</b> on a free hour. You will have {{ HOLD }} minutes to pay the deposit.</p>{% endif %}
+{% if mine %}<p class="box tip">Tap an <b>Open</b> slot to close it (for repairs or private games), and a <b>Closed</b> slot to open it again.</p>
+{% elif user and user.role == 'captain' %}<p class="box tip">Tap <b>Book</b> on a free hour. You will have {{ HOLD }} minutes to pay the deposit.</p>{% endif %}
 {% if not courts %}<p class="box">No courts yet.</p>{% else %}<div class="scroll"><table class="grid"><tr><th>Time</th>{% for c in courts %}<th>{{ ICON[c.sport] }} {{ c.name }}<small>{{ c.sport }} &middot; {{ c.rate|peso }}/hr</small></th>{% endfor %}</tr>
 {% for h in hours %}<tr><th>{{ hl(h) }}</th>{% for c in courts %}{% set s = grid[c.id][h] %}<td>
 {% if s.past %}<span class="chip past">Past</span>
@@ -729,16 +824,34 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 {% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">Log in to book</a>
 {% else %}<span class="chip {{ s.status }}">{{ s.status|capitalize }}</span>{% endif %}</td>{% endfor %}</tr>{% endfor %}</table></div>
 <p class="mut">Deposit to reserve a slot: {{ DEPOSIT }}% of the hourly rate (non-refundable). A pending slot is held for {{ HOLD }} minutes.</p>{% endif %}
-{% if mine %}<div class="box panel">
-<h3>&#10133; Add a court</h3>
+{% if mine %}<h2 id="manage">Manage this venue</h2>
+<div class="panels"><div class="box panel">
+<h3>Add a court</h3>
 <p class="mut">Each court gets its own column on the calendar above.</p>
 <form class="inl" method="post" action="{{ url_for('add_court') }}">{{ csrf() }}<input type="hidden" name="venue_id" value="{{ v.id }}">
 <label>Name<input name="name" required maxlength="40" placeholder="Court 1"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label>
 <label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" placeholder="500"></label><button class="go">Add court</button></form>
+</div>
+  <div class="box panel"><h3>Edit venue</h3>
+    <form class="inl" method="post" action="{{ url_for('edit_venue', id=v.id) }}">{{ csrf() }}
+      <label>Name<input name="name" required maxlength="80" value="{{ v.name }}"></label>
+      <label>Address<input name="address" required maxlength="160" value="{{ v.address }}"></label>
+      <label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="{{ v.open_h }}" required></label>
+      <label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="{{ v.close_h }}" required></label>
+      <button class="go">Save venue</button></form></div>
+  {% if courts %}<div class="box panel"><h3>Courts and rates</h3>
+    {% for c in courts %}<div class="court-row">
+      <form class="inl" method="post" action="{{ url_for('edit_court', id=c.id) }}">{{ csrf() }}
+        <label>{{ c.sport }}<input name="name" required maxlength="40" value="{{ c.name }}"></label>
+        <label>Rate/hr (PHP)<input name="rate" required inputmode="decimal" value="{{ '%g' % (c.rate / 100) }}"></label>
+        <button class="go sm">Save</button></form>
+      <form method="post" action="{{ url_for('delete_court', id=c.id) }}">{{ csrf() }}<button class="btn warn sm">Delete</button></form>
+    </div>{% endfor %}
+    <small>Courts with bookings cannot be deleted; close their slots instead.</small></div>{% endif %}
 </div>{% endif %}{% endblock %}"""
 T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{% block c %}
 <div class="vhead sp-Futsal">
-  <span class="big">&#127942;</span><h1>Amateur ligas</h1>
+  <h1>Amateur ligas</h1>
   <p>Register your team before the slots fill up. {{ ligas|length }} upcoming liga{{ '' if ligas|length == 1 else 's' }}.</p>
 </div>
 <ol class="howliga">
@@ -746,7 +859,7 @@ T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{%
   <li>Type your team name</li>
   <li>Pay the registration fee to claim your spot</li>
 </ol>
-<div class="cards">{% for l in ligas %}<div class="card"><div class="vb sp-{{ l.sport }}">{{ ICON[l.sport] }}</div><span class="when">&#128197; Starts {{ l.starts }}</span>
+<div class="cards">{% for l in ligas %}<div class="card"><div class="vb sp-{{ l.sport }}">{{ ICON[l.sport] }}</div><span class="when">Starts {{ l.starts }}</span>
 <h3>{{ l.name }}</h3><p class="mut">{{ l.sport }} &middot; {{ l.vname }} &middot; starts {{ l.starts }}</p>
 <p>Registration fee <b class="price">{{ l.fee|peso }}</b> &middot; Teams {{ l.taken }}/{{ l.max_teams }}</p><div class="bar"><span style="width:{{ [100, (l.taken * 100 // l.max_teams)]|min }}%"></span></div>
 {% if teams[l.id] %}<details class="teams"><summary>Registered teams ({{ teams[l.id]|length }})</summary>
@@ -808,10 +921,12 @@ T["booked.html"] = """{% extends "base.html" %}{% block t %}Booked{% endblock %}
   <p class="cta"><a class="btn" href="{{ url_for('dash') }}">Go to my dashboard</a><a class="btn ghost" href="{{ url_for('play') }}">Book another court</a></p>
 </section>{% endblock %}"""
 T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %}{% block c %}
-<p class="eyebrow"><i></i> Hi, {{ user.name.split()[0] }}</p>
-<h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1>
+<div class="pagehead"><div><p class="eyebrow">Hi, {{ user.name.split()[0] }}</p>
+<h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1></div>
+{% if user.role == 'captain' %}<p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a><a class="btn ghost" href="{{ url_for('ligas') }}">Join a liga</a></p>
+{% elif user.role == 'owner' %}<p class="cta"><a class="btn" href="#add-venue">Add a venue</a></p>{% endif %}</div>
 {% if notes %}<div class="box">
-  <h3>&#128276; Notifications</h3>
+  <h3>Notifications</h3>
   <ul class="notes">{% for n in notes %}
     <li><span>{{ n.msg }}</span><small>{{ n.created }}</small></li>{% endfor %}
   </ul>
@@ -825,7 +940,7 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
   {% if user.role == 'captain' %}<br><a href="{{ url_for('play') }}">Book your first court &rarr;</a>{% endif %}
 </td></tr>{% endfor %}</table></div>{% endmacro %}
 {% macro report() %}<form class="row noprint" method="get"><label>Month<input type="month" name="month" value="{{ month or '' }}"></label>
-<button class="go sm">Filter</button>{% if month %}<a href="{{ url_for('dash') }}">Show all time</a>{% endif %}<small>Tip: press Ctrl+P to print this report.</small></form>
+<button class="go sm">Filter</button>{% if month %}<a href="{{ url_for('dash') }}">Show all time</a>{% endif %}<small class="nophone">Tip: press Ctrl+P to print this report.</small></form>
 <p class="mut">{{ 'Paid in ' ~ month if month else 'All time' }}</p>{% endmacro %}
 {% macro monm(rows) %}<div class="scroll"><table><tr><th>Month</th><th>Paid bookings</th><th>Gross</th><th>Service fee</th><th>Net to owners</th></tr>
 {% for r in rows %}<tr><td><a href="{{ url_for('dash', month=r.m) }}">{{ r.m }}</a></td><td>{{ r.n }}</td><td>{{ r.gross|peso }}</td><td>{{ r.fee|peso }}</td><td>{{ r.net|peso }}</td></tr>
@@ -841,22 +956,22 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
   <div class="box stat"><small>Deposits paid</small><b>{{ paid|sum(attribute='deposit')|peso }}</b></div>
 </div>
 {% if next %}<h2>My upcoming games</h2><div class="cards">{% for n in next %}
-<a class="card" href="{{ url_for('booked', ref=n.ref) }}"><span class="when">&#128197; {{ 'Today' if n.day == today else n.day }} &middot; {{ hl(n.hour) }}</span>
+<a class="card" href="{{ url_for('booked', ref=n.ref) }}"><span class="when">{{ 'Today' if n.day == today else n.day }} &middot; {{ hl(n.hour) }}</span>
 <h3>{{ ICON[n.sport] }} {{ n.vname }}</h3><p class="mut">{{ n.cname }} &middot; {{ n.address }}</p><small>Ref {{ n.ref }}</small></a>{% endfor %}</div>{% endif %}
-{% if pend %}<p class="fl warnfl">&#9203; You have {{ pend|length }} unpaid reservation{{ '' if pend|length == 1 else 's' }}.
+{% if pend %}<p class="fl warnfl">You have {{ pend|length }} unpaid reservation{{ '' if pend|length == 1 else 's' }}.
   Pay within {{ HOLD }} minutes or the slot goes back on the calendar. <a href="{{ url_for('pay', ref=pend[0].ref) }}">Pay now &rarr;</a></p>{% endif %}
-<p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p>
 <h2>Booking history</h2>{{ bk(bks, none) }}
 {% elif user.role=='owner' %}
-<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
-<div class="panels"><div class="box panel"><h3>&#127967; Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
+<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
+<div class="panels" id="add-venue"><div class="box panel"><h3>Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
 <label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="8" required></label><label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="22" required></label><button class="go">Add venue</button></form></div>
-{% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
+{% if venues %}<div class="box panel"><h3>Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
 <label>Name<input name="name" required maxlength="80"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label><label>Start date<input type="date" name="starts" min="{{ today }}" required></label>
 <label>Fee per team (PHP)<input name="fee" required inputmode="decimal"></label><label>Team limit<input type="number" name="max_teams" min="2" max="64" value="8" required></label><button class="go">Create liga</button></form></div>{% endif %}</div>
 {% if venues %}<h2>My ligas</h2><div class="scroll"><table><tr><th>Liga</th><th>Sport</th><th>Venue</th><th>Starts</th><th>Fee</th><th>Teams</th></tr>{% for l in ligas %}<tr><td>{{ l.name }}</td><td>{{ l.sport }}</td><td>{{ l.vname }}</td><td>{{ l.starts }}</td><td>{{ l.fee|peso }}</td><td>{{ l.taken }}/{{ l.max_teams }}
   {% if teams[l.id] %}<small>{{ teams[l.id]|join(', ') }}</small>{% endif %}</td></tr>{% else %}<tr><td colspan="6" class="mut">None yet.</td></tr>{% endfor %}</table></div>{% endif %}
 <h2>Bookings</h2>{{ bk(bks, 'Captain') }}
+<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}
 {% else %}
 <div class="stats"><div class="box stat"><small>Paid transactions</small><b>{{ tot.n }}</b></div><div class="box stat"><small>Gross deposits</small><b>{{ tot.gross|peso }}</b></div><div class="box stat"><small>Platform fees ({{ FEE }}%)</small><b>{{ tot.fee|peso }}</b></div>
 <div class="box stat"><small>Owner payouts due</small><b>{{ tot.due|peso }}</b></div><div class="box stat"><small>Payouts released</small><b>{{ tot.sent|peso }}</b></div></div>
@@ -866,20 +981,20 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <td>{% if u.role!='admin' %}<form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}"""
 T["play.html"] = """{% extends "base.html" %}{% block t %}Book a court{% endblock %}{% block c %}
 {% with step=1 %}{% include "steps.html" %}{% endwith %}
-<h1>&#127942; What do you want to play?</h1><p class="mut">Step 1 of 3 &middot; choose a type of court. Next you will pick a day and a time.</p>
+<h1>What do you want to play?</h1><p class="mut">Step 1 of 3 &middot; choose a type of court. Next you will pick a day and a time.</p>
 <div class="cards">{% for s in SPORTS %}{% set r = rows.get(s) %}{% if r %}<a class="card" href="{{ url_for('play_sport', sport=s) }}"><div class="vb sp-{{ s }}">{{ ICON[s] }}</div><h3>{{ s }}</h3>
 <p class="mut">{{ r.courts }} court{{ '' if r.courts==1 else 's' }} in {{ r.venues }} venue{{ '' if r.venues==1 else 's' }}</p><p><b class="price">from {{ r.low|peso }}/hr</b></p><span class="btn sm">Choose {{ s }} &rarr;</span></a>
 {% else %}<div class="card" style="opacity:.55"><div class="vb sp-{{ s }}">{{ ICON[s] }}</div><h3>{{ s }}</h3><p class="mut">No courts listed yet.</p></div>{% endif %}{% endfor %}</div>{% endblock %}"""
 T["play_sport.html"] = """{% extends "base.html" %}{% block t %}Book {{ sport }}{% endblock %}{% block c %}
 {% with step=2 %}{% include "steps.html" %}{% endwith %}
 <div class="vhead sp-{{ sport }}"><span class="big">{{ ICON[sport] }}</span><h1>{{ sport }} courts</h1><p>Step 2 of 3 &middot; pick a day, then click a time to reserve it.</p></div>
-{% if not user %}<p class="box">&#128274; <a href="{{ url_for('login', next=request.full_path) }}">Log in</a> or <a href="{{ url_for('register') }}">sign up as a Team Captain</a> to book. You can browse times first.</p>
+{% if not user %}<p class="box"><a href="{{ url_for('login', next=request.full_path) }}">Log in</a> or <a href="{{ url_for('register') }}">sign up as a Team Captain</a> to book. You can browse times first.</p>
 {% elif user.role!='captain' %}<p class="box">You are logged in as a <b>{{ user.role }}</b>. Only <b>Team Captain</b> accounts can book courts. Sign up with another email as a Team Captain.</p>{% endif %}
 <div class="tabs">{% for d in days %}<a class="{{ 'on' if d.iso==day }}" href="{{ url_for('play_sport', sport=sport, day=d.iso) }}">{{ d.label }}</a>{% endfor %}</div>
 <form class="row" method="get"><label>Other date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go sm">Go</button></form>
-{% for o in out %}<div class="box"><h2 style="margin-top:0">{{ o.v.name }}</h2><p class="mut">&#128205; {{ o.v.address }} &middot; open {{ hl(o.v.open_h) }} to {{ hl(o.v.close_h) }}</p>
+{% for o in out %}<div class="box"><h2 style="margin-top:0">{{ o.v.name }}</h2><p class="mut">{{ o.v.address }} &middot; open {{ hl(o.v.open_h) }} to {{ hl(o.v.close_h) }}</p>
 {% for k in o.courts %}<h3>{{ ICON[sport] }} {{ k.c.name }} <small>&middot; {{ k.c.rate|peso }}/hr &middot; deposit {{ ((k.c.rate*DEPOSIT+50)//100)|peso }}</small></h3>
-{% if k.slots %}{% for part, lo_h, hi_h in [('&#127749; Morning', 0, 12), ('&#9728;&#65039; Afternoon', 12, 17), ('&#127769; Evening', 17, 24)] %}
+{% if k.slots %}{% for part, lo_h, hi_h in [('Morning', 0, 12), ('Afternoon', 12, 17), ('Evening', 17, 24)] %}
 {% set ps = k.slots|selectattr('hour', 'ge', lo_h)|selectattr('hour', 'lt', hi_h)|list %}{% if ps %}
 <p class="part">{{ part|safe }}</p><div class="slots">{% for s in ps %}{% if s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><button class="chip open" title="Reserve {{ hl(s.hour) }}">{{ hl(s.hour) }}</button></form>
 {% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">{{ hl(s.hour) }}</a>
