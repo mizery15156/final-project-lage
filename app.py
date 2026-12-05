@@ -571,7 +571,7 @@ h1{font-size:2.1rem;margin:.2rem 0 .6rem;line-height:1.1}h2{margin:2.4rem 0 .8re
 .hero:before,.hero:after{content:"";position:absolute;pointer-events:none;border:2px solid var(--acc);opacity:.22}
 .hero:before{right:-120px;top:50%;width:360px;height:360px;margin-top:-180px;border-radius:50%}
 .hero:after{right:-2px;top:50%;width:150px;height:220px;margin-top:-110px;border-right:0}
-.hero-in{position:relative;z-index:1;max-width:620px}.hero h1{font-size:clamp(2.3rem,6vw,3.8rem);line-height:1.02;margin:.6rem 0 .9rem}
+.hero-in{position:relative;z-index:1;max-width:760px}.hero h1{font-size:clamp(2.3rem,6vw,3.8rem);line-height:1.02;margin:.6rem 0 .9rem}
 .hero em{font-style:normal;color:var(--acc)}.hero p{color:var(--mut);font-size:1.1rem;max-width:540px}
 .cta{display:flex;flex-wrap:wrap;gap:.7rem;margin:1.4rem 0}
 .pills{display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;list-style:none;padding:0;margin:0;font-weight:600;font-size:.92rem}.pills li:before{content:"\\2713  ";color:var(--ok);font-weight:900}
@@ -593,7 +593,10 @@ a.card{transition:border-color .15s}a.card:hover{border-color:var(--ink)}a.card:
 .sp-Basketball{background:#c9581f}.sp-Badminton{background:#2f6f8f}.sp-Futsal{background:#2e7d4f}.sp-Pickleball{background:#8a6d1f}
 .vhead{border-radius:10px;padding:1.3rem 1.5rem;margin-bottom:1rem;position:relative;overflow:hidden;color:#fff}.vhead h1,.vhead p{position:relative;margin:.2rem 0}
 .vhead .big{position:absolute;right:1.2rem;top:50%;transform:translateY(-50%);opacity:.35}.vhead .big .ic{width:5rem;height:5rem;stroke-width:1.2}
-.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:1rem 2rem}.steps>div{border-left:2px solid var(--acc);padding:.2rem 0 .2rem 1rem}.steps p{margin:.3rem 0 0}
+.hero-stats{position:relative;z-index:1;display:grid;grid-template-columns:repeat(4,1fr);gap:1rem;margin:2.2rem 0 0;padding-top:1.2rem;border-top:1px solid var(--line)}
+.hero-stats dt{font:700 .72rem var(--hd);text-transform:uppercase;letter-spacing:.1em;color:var(--mut)}.hero-stats dd{margin:.1rem 0 0;font:700 1.7rem var(--hd)}
+.pagehead{display:flex;flex-wrap:wrap;gap:.5rem 1.5rem;align-items:end;justify-content:space-between;margin-bottom:.6rem}.pagehead .cta{margin:0 0 .6rem}.pagehead h1{margin-bottom:.4rem}
 .num{display:inline-grid;place-items:center;width:2rem;height:2rem;border-radius:50%;border:2px solid var(--acc);color:var(--acc);font:700 1rem var(--hd);margin-bottom:.4rem}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.8rem}.stat{margin:0}.stat b{display:block;font:700 1.9rem var(--hd);color:var(--ink)}
 .tabs{display:flex;gap:.4rem;flex-wrap:wrap;margin:1rem 0}.tabs a{display:inline-flex;align-items:center;gap:.35rem;padding:.35rem .9rem;border-radius:6px;border:1px solid var(--line2);background:var(--paper);color:var(--ink);text-decoration:none;font-weight:600}
@@ -617,7 +620,7 @@ tbody tr:hover td{background:#1c1c1c}
 .grid tr:first-child th{border-bottom:2px solid var(--ink);color:var(--ink)}
 .grid td,.grid th{text-align:center;border-right:1px solid var(--line)}.grid td:last-child,.grid th:last-child{border-right:0}
 .grid th:first-child{text-align:left;font:600 .85rem var(--mono);letter-spacing:0;text-transform:none;color:var(--ink);position:sticky;left:0;z-index:1;background:var(--paper)}
-.grid td{padding:.35rem}.grid .chip{display:block;width:100%;min-width:90px;border-radius:4px}
+.grid td{padding:.35rem}.grid th:first-child{white-space:nowrap}.grid .chip{display:block;width:100%;min-width:90px;border-radius:4px}
 .chip{display:inline-block;min-width:80px;padding:.25rem .6rem;border-radius:5px;font:inherit;font-size:.8rem;font-weight:700;text-align:center;border:1px solid transparent;text-decoration:none;cursor:default}
 button.chip,a.chip{cursor:pointer}button.chip:hover,a.chip:hover{background:var(--ok);color:#fff}
 .open{background:var(--okbg);color:var(--ok);border-color:#24583d}
@@ -670,8 +673,21 @@ button.chip,a.chip{cursor:pointer}button.chip:hover,a.chip:hover{background:var(
 
 @media(max-width:760px){.auth{grid-template-columns:1fr}.auth-side{order:-1;padding:1.3rem}.auth-side ul,.auth-note{display:none}.auth-side h2{margin:0}
   .paygrid{grid-template-columns:1fr}.notes li{flex-direction:column;gap:.1rem}}
-@media(max-width:600px){.hero{padding:2.2rem 1.2rem}.hero:before,.hero:after{display:none}
-  header nav{flex-wrap:nowrap;overflow-x:auto;width:100%;padding-bottom:.2rem}nav a,nav .who{white-space:nowrap}}
+@media(max-width:600px){
+  header{padding:.6rem .9rem}header nav{width:100%;gap:.3rem 1rem;font-size:.92rem}nav .who{display:none}nav a.btn{margin-left:auto}
+  main{padding:1.1rem .8rem 2.4rem}h1{font-size:1.7rem}h2{font-size:1.3rem;margin-top:2rem}
+  .hero{padding:1.7rem 1.1rem}.hero:before,.hero:after{display:none}.hero h1{font-size:2.15rem}.hero p{font-size:1rem}
+  .hero-stats{grid-template-columns:repeat(2,1fr);margin-top:1.6rem}.hero-stats dd{font-size:1.4rem}
+  .cta .btn,.owner-cta .btn,.pagehead .cta{flex:1 1 100%;text-align:center}.pagehead .cta{display:flex;gap:.5rem}.pagehead .cta .btn{flex:1}
+  .btn.big{padding:.75rem 1rem;font-size:1rem}
+  form.inl label,.panel .inl label,.court-row .inl label{flex:1 1 100%}.row label{flex:1 1 170px}.nophone{display:none}form.inl>button,.search button{width:100%}
+  .tabs{flex-wrap:nowrap;overflow-x:auto;padding-bottom:.3rem;scrollbar-width:none}.tabs a{white-space:nowrap}
+  .slots{display:grid;grid-template-columns:repeat(3,1fr)}.slots .chip,.slots form button{width:100%;min-width:0;padding:.55rem .2rem}
+  .grid .chip{min-width:64px;font-size:.75rem;padding:.45rem .2rem}th,td{padding:.5rem .55rem;font-size:.86rem}
+  .stats{grid-template-columns:repeat(2,1fr);gap:.6rem}.stat b{font-size:1.45rem}
+  .vhead{padding:1.1rem}.vhead .big{display:none}.stepper{gap:.3rem 1rem}.stepper li{font-size:.8rem}
+  .panels{grid-template-columns:1fr}.court-row form:last-child{width:100%}.court-row form:last-child .btn{width:100%}
+  .legend{gap:.4rem .9rem;font-size:.8rem}.owner-cta{padding:1.2rem}}
 @media print{:root{--bg:#fff;--paper:#fff;--ink:#000;--mut:#444;--line:#bbb;--line2:#999;--field:#fff}.noprint,.cta,form,header,footer,.stepper,.paybtns,.hold{display:none!important}body{background:#fff}.box,.receipt,.scroll{border-color:#999}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
@@ -699,11 +715,9 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
 <h1>Naa pa'y bakante?<br><em>Check here, not by text.</em></h1>
 <p>See which hours are free at basketball, badminton, futsal and pickleball courts in Tagum, pay a {{ DEPOSIT }}% deposit, and the slot is yours. No more waiting for the caretaker to reply.</p>
 <div class="cta"><a class="btn big" href="{{ url_for('play') }}">Book a court now</a><a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
-<ul class="pills"><li>Slot locks when you reserve</li><li>No double bookings</li><li>Only a {{ DEPOSIT }}% deposit</li></ul></div></section>
-<div class="stats"><div class="box stat"><b>{{ stats.venues }}</b><small>Venues</small></div><div class="box stat"><b>{{ stats.courts }}</b><small>Courts</small></div><div class="box stat"><b>{{ stats.ligas }}</b><small>Upcoming ligas</small></div><div class="box stat"><b>{{ HOLD }} min</b><small>Slot hold while you pay</small></div></div>
-<h2>How it works</h2><div class="steps"><div class="card"><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
-<div class="card"><span class="num">2</span><h3>Lock your slot</h3><p class="mut">Pay a {{ DEPOSIT }}% deposit within {{ HOLD }} minutes and it is yours.</p></div>
-<div class="card"><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
+<ul class="pills"><li>Slot locks when you reserve</li><li>No double bookings</li><li>Only a {{ DEPOSIT }}% deposit</li></ul></div>
+<dl class="hero-stats"><div><dt>Venues</dt><dd>{{ stats.venues }}</dd></div><div><dt>Courts</dt><dd>{{ stats.courts }}</dd></div>
+<div><dt>Upcoming ligas</dt><dd>{{ stats.ligas }}</dd></div><div><dt>Slot hold</dt><dd>{{ HOLD }} min</dd></div></dl></section>
 <h2 id="venues">Find a venue</h2>
 <div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
 <form class="row search" method="get" action="{{ url_for('home') }}#venues">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
@@ -713,6 +727,9 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
 </form>
 <div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
 {% else %}<p class="mut">{{ 'No venues match your search. Try another barangay or a higher price.' if find or mx else 'No venues listed yet.' }}</p>{% endfor %}</div>
+<h2>How it works</h2><div class="steps"><div><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
+<div><span class="num">2</span><h3>Lock your slot</h3><p class="mut">Pay a {{ DEPOSIT }}% deposit within {{ HOLD }} minutes and it is yours.</p></div>
+<div><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
 <section class="owner-cta box">
   <div>
     <h2>Own a court in Tagum?</h2>
@@ -807,14 +824,14 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 {% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">Log in to book</a>
 {% else %}<span class="chip {{ s.status }}">{{ s.status|capitalize }}</span>{% endif %}</td>{% endfor %}</tr>{% endfor %}</table></div>
 <p class="mut">Deposit to reserve a slot: {{ DEPOSIT }}% of the hourly rate (non-refundable). A pending slot is held for {{ HOLD }} minutes.</p>{% endif %}
-{% if mine %}<div class="box panel">
+{% if mine %}<h2 id="manage">Manage this venue</h2>
+<div class="panels"><div class="box panel">
 <h3>Add a court</h3>
 <p class="mut">Each court gets its own column on the calendar above.</p>
 <form class="inl" method="post" action="{{ url_for('add_court') }}">{{ csrf() }}<input type="hidden" name="venue_id" value="{{ v.id }}">
 <label>Name<input name="name" required maxlength="40" placeholder="Court 1"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label>
 <label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" placeholder="500"></label><button class="go">Add court</button></form>
 </div>
-<div class="panels">
   <div class="box panel"><h3>Edit venue</h3>
     <form class="inl" method="post" action="{{ url_for('edit_venue', id=v.id) }}">{{ csrf() }}
       <label>Name<input name="name" required maxlength="80" value="{{ v.name }}"></label>
@@ -904,8 +921,10 @@ T["booked.html"] = """{% extends "base.html" %}{% block t %}Booked{% endblock %}
   <p class="cta"><a class="btn" href="{{ url_for('dash') }}">Go to my dashboard</a><a class="btn ghost" href="{{ url_for('play') }}">Book another court</a></p>
 </section>{% endblock %}"""
 T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %}{% block c %}
-<p class="eyebrow">Hi, {{ user.name.split()[0] }}</p>
-<h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1>
+<div class="pagehead"><div><p class="eyebrow">Hi, {{ user.name.split()[0] }}</p>
+<h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1></div>
+{% if user.role == 'captain' %}<p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a><a class="btn ghost" href="{{ url_for('ligas') }}">Join a liga</a></p>
+{% elif user.role == 'owner' %}<p class="cta"><a class="btn" href="#add-venue">Add a venue</a></p>{% endif %}</div>
 {% if notes %}<div class="box">
   <h3>Notifications</h3>
   <ul class="notes">{% for n in notes %}
@@ -921,7 +940,7 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
   {% if user.role == 'captain' %}<br><a href="{{ url_for('play') }}">Book your first court &rarr;</a>{% endif %}
 </td></tr>{% endfor %}</table></div>{% endmacro %}
 {% macro report() %}<form class="row noprint" method="get"><label>Month<input type="month" name="month" value="{{ month or '' }}"></label>
-<button class="go sm">Filter</button>{% if month %}<a href="{{ url_for('dash') }}">Show all time</a>{% endif %}<small>Tip: press Ctrl+P to print this report.</small></form>
+<button class="go sm">Filter</button>{% if month %}<a href="{{ url_for('dash') }}">Show all time</a>{% endif %}<small class="nophone">Tip: press Ctrl+P to print this report.</small></form>
 <p class="mut">{{ 'Paid in ' ~ month if month else 'All time' }}</p>{% endmacro %}
 {% macro monm(rows) %}<div class="scroll"><table><tr><th>Month</th><th>Paid bookings</th><th>Gross</th><th>Service fee</th><th>Net to owners</th></tr>
 {% for r in rows %}<tr><td><a href="{{ url_for('dash', month=r.m) }}">{{ r.m }}</a></td><td>{{ r.n }}</td><td>{{ r.gross|peso }}</td><td>{{ r.fee|peso }}</td><td>{{ r.net|peso }}</td></tr>
@@ -941,11 +960,10 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <h3>{{ ICON[n.sport] }} {{ n.vname }}</h3><p class="mut">{{ n.cname }} &middot; {{ n.address }}</p><small>Ref {{ n.ref }}</small></a>{% endfor %}</div>{% endif %}
 {% if pend %}<p class="fl warnfl">You have {{ pend|length }} unpaid reservation{{ '' if pend|length == 1 else 's' }}.
   Pay within {{ HOLD }} minutes or the slot goes back on the calendar. <a href="{{ url_for('pay', ref=pend[0].ref) }}">Pay now &rarr;</a></p>{% endif %}
-<p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p>
 <h2>Booking history</h2>{{ bk(bks, none) }}
 {% elif user.role=='owner' %}
-<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
-<div class="panels"><div class="box panel"><h3>Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
+<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
+<div class="panels" id="add-venue"><div class="box panel"><h3>Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
 <label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="8" required></label><label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="22" required></label><button class="go">Add venue</button></form></div>
 {% if venues %}<div class="box panel"><h3>Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
 <label>Name<input name="name" required maxlength="80"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label><label>Start date<input type="date" name="starts" min="{{ today }}" required></label>
@@ -953,6 +971,7 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 {% if venues %}<h2>My ligas</h2><div class="scroll"><table><tr><th>Liga</th><th>Sport</th><th>Venue</th><th>Starts</th><th>Fee</th><th>Teams</th></tr>{% for l in ligas %}<tr><td>{{ l.name }}</td><td>{{ l.sport }}</td><td>{{ l.vname }}</td><td>{{ l.starts }}</td><td>{{ l.fee|peso }}</td><td>{{ l.taken }}/{{ l.max_teams }}
   {% if teams[l.id] %}<small>{{ teams[l.id]|join(', ') }}</small>{% endif %}</td></tr>{% else %}<tr><td colspan="6" class="mut">None yet.</td></tr>{% endfor %}</table></div>{% endif %}
 <h2>Bookings</h2>{{ bk(bks, 'Captain') }}
+<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}
 {% else %}
 <div class="stats"><div class="box stat"><small>Paid transactions</small><b>{{ tot.n }}</b></div><div class="box stat"><small>Gross deposits</small><b>{{ tot.gross|peso }}</b></div><div class="box stat"><small>Platform fees ({{ FEE }}%)</small><b>{{ tot.fee|peso }}</b></div>
 <div class="box stat"><small>Owner payouts due</small><b>{{ tot.due|peso }}</b></div><div class="box stat"><small>Payouts released</small><b>{{ tot.sent|peso }}</b></div></div>
