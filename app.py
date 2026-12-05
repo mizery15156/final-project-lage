@@ -583,7 +583,7 @@ h1{font-size:2.1rem;margin:.2rem 0 .6rem;line-height:1.1}h2{margin:2.4rem 0 .8re
 .btn.ghost{background:transparent;color:var(--ink);border-color:var(--ink)}.btn.ghost:hover{background:var(--ink);color:#fff}
 .btn.dark{background:var(--ink);border-color:var(--ink)}.btn.dark:hover{background:#000}
 .btn.warn{background:transparent;color:var(--red);border-color:var(--red)}.btn.warn:hover{background:var(--redbg)}
-.sm{padding:.3rem .75rem;font-size:.85rem}
+.sm,.btn.sm,.go.sm{padding:.3rem .75rem;font-size:.85rem}
 
 /* surfaces */
 .cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:1rem}
