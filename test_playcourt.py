@@ -119,6 +119,11 @@ class T(unittest.TestCase):
         self.assertEqual(self.cap2.post(f"/owner/court/{spare}/delete", data={"t": tok(self.cap2)}).status_code, 403)
         self.assertIn("Court deleted", self.post(self.owner, f"/owner/court/{spare}/delete").get_data(as_text=True))
         self.post(self.owner, "/owner/court/1/edit", name="Court 1", rate="600")  # later checks use the original name
+        d4 = (date.today() + timedelta(days=4)).isoformat()
+        self.assertIn("slots closed", self.post(self.owner, "/owner/venue/1/day", day=d4, action="close").get_data(as_text=True))
+        self.assertEqual(db.execute("select count(*) from slots where day=? and status='open'", (d4,)).fetchone()[0], 0)
+        self.assertIn("slots reopened", self.post(self.owner, "/owner/venue/1/day", day=d4, action="open").get_data(as_text=True))
+        self.assertEqual(self.cap2.post("/owner/venue/1/day", data={"t": tok(self.cap2), "day": d4, "action": "close"}).status_code, 403)
 
     def test_z_hardening(self):
         # non-ASCII CSRF token must be a clean 400, not a crash

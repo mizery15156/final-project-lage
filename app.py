@@ -396,6 +396,21 @@ def delete_court(id):
             d.execute("DELETE FROM slots WHERE court_id=?", (id,)); d.execute("DELETE FROM courts WHERE id=?", (id,)); flash("Court deleted.", "ok")
     return redirect(url_for("venue", id=c["venue_id"]))
 
+@app.post("/owner/venue/<int:id>/day")
+@need("owner")
+def toggle_day(id):
+    """Close (or reopen) every free hour of one day, e.g. for a holiday or repairs."""
+    v = own_venue(id); day = request.form.get("day", ""); act = request.form.get("action")
+    try: d = datetime.strptime(day, "%Y-%m-%d").date()
+    except ValueError: abort(400)
+    if act not in ("close", "open") or not today() <= d <= today() + timedelta(days=30): abort(400)
+    ensure_slots(v, day); frm, to = ("open", "closed") if act == "close" else ("closed", "open")
+    first = local_now().hour + 1 if d == today() else 0   # hours already started stay as they are
+    n = ex("UPDATE slots SET status=? WHERE status=? AND day=? AND hour>=? AND court_id IN (SELECT id FROM courts WHERE venue_id=?)",
+           to, frm, day, first, id).rowcount
+    flash("%d slot%s %s." % (n, "" if n == 1 else "s", "closed" if act == "close" else "reopened"), "ok")
+    return redirect(url_for("venue", id=id, day=day))
+
 @app.post("/owner/slot/<int:id>/toggle")
 @need("owner")
 def toggle_slot(id):
@@ -752,6 +767,9 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 <form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
 <label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
 {% if next %}<a class="btn ghost sm" href="?day={{ next }}">Next day &rarr;</a>{% endif %}</form>
+{% if mine %}<form class="row noprint" method="post" action="{{ url_for('toggle_day', id=v.id) }}">{{ csrf() }}<input type="hidden" name="day" value="{{ day }}">
+  <button class="btn warn sm" name="action" value="close">Close all free slots this day</button>
+  <button class="btn ghost sm" name="action" value="open">Reopen closed slots this day</button></form>{% endif %}
 <ul class="legend">
   <li><span class="chip open">Open</span> free to book</li>
   <li><span class="chip pending">Pending</span> someone is paying</li>
