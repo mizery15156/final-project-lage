@@ -28,7 +28,13 @@ DEPOSIT_PCT = 50   # non-refundable deposit = 50% of the slot rate
 HOLD_MIN = 10      # minutes a pending slot stays locked
 SPORTS = ["Basketball", "Badminton", "Futsal", "Pickleball"]
 TS = "%Y-%m-%d %H:%M:%S"
-ICON = {"Basketball": "\U0001F3C0", "Badminton": "\U0001F3F8", "Futsal": "\u26BD", "Pickleball": "\U0001F3D3"}
+ICON = {s: Markup('<svg class="ic" aria-hidden="true"><use href="#i-%s"/></svg>' % s) for s in SPORTS}   # line icons, defined once in base.html
+ICONS = """<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+<symbol id="i-Basketball" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3v18M5.6 5.6c3 3.2 3 9.6 0 12.8M18.4 5.6c-3 3.2-3 9.6 0 12.8"/></symbol>
+<symbol id="i-Badminton" viewBox="0 0 24 24"><circle cx="12" cy="18.5" r="2.5"/><path d="M9.8 17.3 6.5 4h11l-3.3 13.3M10.2 4l.9 12.1M13.8 4l-.9 12.1M7.6 8.5h8.8"/></symbol>
+<symbol id="i-Futsal" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m12 7.5 3.8 2.8-1.5 4.4H9.7l-1.5-4.4zM12 7.5V3.2M15.8 10.3l4.1-1.4M14.3 14.7l2.6 3.6M9.7 14.7l-2.6 3.6M8.2 10.3 4.1 8.9"/></symbol>
+<symbol id="i-Pickleball" viewBox="0 0 24 24"><path d="M15.3 3.6a5 5 0 0 1 0 7.1l-3.9 3.9a5 5 0 0 1-7.1-7.1l3.9-3.9a5 5 0 0 1 7.1 0z"/><path d="m12.5 13.5 6.8 6.8"/><circle cx="19" cy="5" r="2"/></symbol>
+</svg>"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
@@ -672,8 +678,8 @@ button.chip,a.chip{cursor:pointer}button.chip:hover,a.chip:hover{background:var(
 T = {}
 T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#fffdf8">
 <title>{% block t %}PlayCourt{% endblock %} | PlayCourt</title><style>""" + CSS + """</style></head><body>
-<a class="skip" href="#main">Skip to content</a>
-<header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a><nav>
+<a class="skip" href="#main">Skip to content</a>""" + ICONS + """
+<header><a class="brand" href="{{ url_for('home') }}">{{ ICON.Basketball }}<span>Play<b>Court</b></span></a><nav>
 <a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}">Venues</a><a href="{{ url_for('ligas') }}">Ligas</a>
 {% if user %}<a href="{{ url_for('dash') }}">{{ 'Admin' if user.role=='admin' else 'Dashboard' }}</a><span class="who">{{ user.name }}</span>
 <form method="post" action="{{ url_for('logout') }}" style="display:inline">{{ csrf() }}<button>Log out</button></form>
@@ -684,7 +690,7 @@ T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><
 <p>&#127942; PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</p>
 <p class="fsm">IT Elective 2 final project &middot; Built with Flask and SQLite</p></footer></body></html>"""
 T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
-<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div><p class="eyebrow">Error {{ code }}</p>
+<p class="big" aria-hidden="true">{{ ICON.Basketball }}</p><p class="eyebrow">Error {{ code }}</p>
 <h1>{{ 'Out of bounds!' if code==404 else name }}</h1><p class="mut">{{ msg }}</p>
 <p class="cta"><a class="btn" href="{{ url_for('home') }}">Back home</a><a class="btn ghost" href="{{ url_for('play') }}">Book a court</a></p>
 {% if code==403 and not user %}<p class="mut"><a href="{{ url_for('login') }}">Log in</a> to continue.</p>{% endif %}</section>{% endblock %}"""
@@ -751,8 +757,8 @@ T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock
     <p class="mut">Free to join. Pick how you will use PlayCourt.</p>
     <form class="f" method="post">{{ csrf() }}
       <fieldset class="roles"><legend>I am a</legend>
-        <label class="role"><input type="radio" name="role" value="captain" checked><span>&#127936;<b>Team captain</b><small>Book courts and join ligas</small></span></label>
-        <label class="role"><input type="radio" name="role" value="owner"><span>&#127967;<b>Venue owner</b><small>List courts and manage slots</small></span></label>
+        <label class="role"><input type="radio" name="role" value="captain" checked><span>{{ ICON.Basketball }}<b>Team captain</b><small>Book courts and join ligas</small></span></label>
+        <label class="role"><input type="radio" name="role" value="owner"><span>{{ ICON.Futsal }}<b>Venue owner</b><small>List courts and manage slots</small></span></label>
       </fieldset>
       <label>Full name<input name="name" required maxlength="60" autocomplete="name" placeholder="Juan Dela Cruz"></label>
       <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
