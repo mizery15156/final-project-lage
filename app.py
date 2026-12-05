@@ -687,7 +687,7 @@ T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><
 <main id="main">{% for c,m in get_flashed_messages(with_categories=true) %}<p class="fl {{ c }}" role="status">{{ m }}</p>{% endfor %}{% block c %}{% endblock %}</main>
 <footer><nav class="fnav"><a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}#venues">Venues</a>
 <a href="{{ url_for('ligas') }}">Ligas</a>{% if not user %}<a href="{{ url_for('register') }}">List your venue</a>{% endif %}</nav>
-<p>&#127942; PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</p>
+<p>PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</p>
 <p class="fsm">IT Elective 2 final project &middot; Built with Flask and SQLite</p></footer></body></html>"""
 T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
 <p class="big" aria-hidden="true">{{ ICON.Basketball }}</p><p class="eyebrow">Error {{ code }}</p>
@@ -695,25 +695,23 @@ T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %
 <p class="cta"><a class="btn" href="{{ url_for('home') }}">Back home</a><a class="btn ghost" href="{{ url_for('play') }}">Book a court</a></p>
 {% if code==403 and not user %}<p class="mut"><a href="{{ url_for('login') }}">Log in</a> to continue.</p>{% endif %}</section>{% endblock %}"""
 T["home.html"] = """{% extends "base.html" %}{% block c %}
-<section class="hero"><div class="hero-in"><span class="eyebrow"><i></i> Tagum City &middot; live court calendars</span>
-<h1>Book the court.<br><em>Own the game.</em></h1>
-<p>Reserve basketball, badminton, futsal and pickleball courts in seconds and register your team in local ligas. Live calendars, instant slot lock, zero double bookings.</p>
-<div class="cta"><a class="btn big pulse" href="{{ url_for('play') }}">Book a court now</a><a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
-<ul class="pills"><li>&#9889; Slot locks instantly</li><li>&#128274; No double bookings</li><li>&#128184; Just a {{ DEPOSIT }}% deposit</li></ul></div>
-<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div></section>
-<div class="marq" aria-hidden="true"><div>{% for i in range(4) %}{% for s in SPORTS %}<span>{{ ICON[s] }} {{ s|upper }}</span>{% endfor %}<span>&#127942; LIGAS</span><span>&#128197; LIVE CALENDARS</span>{% endfor %}</div></div>
+<section class="hero"><div class="hero-in"><p class="eyebrow">Tagum City courts</p>
+<h1>Naa pa'y bakante?<br><em>Check here, not by text.</em></h1>
+<p>See which hours are free at basketball, badminton, futsal and pickleball courts in Tagum, pay a {{ DEPOSIT }}% deposit, and the slot is yours. No more waiting for the caretaker to reply.</p>
+<div class="cta"><a class="btn big" href="{{ url_for('play') }}">Book a court now</a><a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
+<ul class="pills"><li>Slot locks when you reserve</li><li>No double bookings</li><li>Only a {{ DEPOSIT }}% deposit</li></ul></div></section>
 <div class="stats"><div class="box stat"><b>{{ stats.venues }}</b><small>Venues</small></div><div class="box stat"><b>{{ stats.courts }}</b><small>Courts</small></div><div class="box stat"><b>{{ stats.ligas }}</b><small>Upcoming ligas</small></div><div class="box stat"><b>{{ HOLD }} min</b><small>Slot hold while you pay</small></div></div>
 <h2>How it works</h2><div class="steps"><div class="card"><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
 <div class="card"><span class="num">2</span><h3>Lock your slot</h3><p class="mut">Pay a {{ DEPOSIT }}% deposit within {{ HOLD }} minutes and it is yours.</p></div>
 <div class="card"><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
 <h2 id="venues">Find a venue</h2>
-<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">&#10024; All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
+<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
 <form class="row search" method="get" action="{{ url_for('home') }}#venues">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
   <label>Venue or barangay<input type="search" name="q" value="{{ find }}" maxlength="60" placeholder="e.g. Apokon, Visayan Village"></label>
   <label>Max price per hour (PHP)<input type="number" name="max" min="1" value="{{ mx or '' }}" placeholder="Any"></label>
   <button class="go">Search</button>{% if find or mx %}<a href="{{ url_for('home', sport=sport) }}#venues">Clear</a>{% endif %}
 </form>
-<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
+<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
 {% else %}<p class="mut">{{ 'No venues match your search. Try another barangay or a higher price.' if find or mx else 'No venues listed yet.' }}</p>{% endfor %}</div>
 <section class="owner-cta box">
   <div>
@@ -741,10 +739,10 @@ T["auth_side.html"] = """<aside class="auth-side sp-Basketball" aria-hidden="tru
   <span class="big">{% for s in SPORTS %}{{ ICON[s] }}{% endfor %}</span>
   <h2>Your court, your time.</h2>
   <ul>
-    <li>&#9889; Live calendars for every venue</li>
-    <li>&#128274; Slots lock the moment you reserve</li>
-    <li>&#127942; Join local ligas with one form</li>
-    <li>&#128184; Only a {{ DEPOSIT }}% deposit to confirm</li>
+    <li>Live calendars for every venue</li>
+    <li>Slots lock the moment you reserve</li>
+    <li>Join local ligas with one form</li>
+    <li>Only a {{ DEPOSIT }}% deposit to confirm</li>
   </ul>
   <p class="auth-note">Made for courts in Tagum City.</p>
 </aside>"""
@@ -786,7 +784,7 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
   {% include "auth_side.html" %}
 </div>{% endblock %}"""
 T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblock %}{% block c %}
-<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p></div>
+<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>{{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p></div>
 <form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
 <label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
 {% if next %}<a class="btn ghost sm" href="?day={{ next }}">Next day &rarr;</a>{% endif %}</form>
@@ -799,8 +797,8 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
   <li><span class="chip booked">Booked</span> taken</li>
   <li><span class="chip closed">Closed</span> not available</li>
 </ul>
-{% if mine %}<p class="box tip">&#128161; Tap an <b>Open</b> slot to close it (for repairs or private games), and a <b>Closed</b> slot to open it again.</p>
-{% elif user and user.role == 'captain' %}<p class="box tip">&#128161; Tap <b>Book</b> on a free hour. You will have {{ HOLD }} minutes to pay the deposit.</p>{% endif %}
+{% if mine %}<p class="box tip">Tap an <b>Open</b> slot to close it (for repairs or private games), and a <b>Closed</b> slot to open it again.</p>
+{% elif user and user.role == 'captain' %}<p class="box tip">Tap <b>Book</b> on a free hour. You will have {{ HOLD }} minutes to pay the deposit.</p>{% endif %}
 {% if not courts %}<p class="box">No courts yet.</p>{% else %}<div class="scroll"><table class="grid"><tr><th>Time</th>{% for c in courts %}<th>{{ ICON[c.sport] }} {{ c.name }}<small>{{ c.sport }} &middot; {{ c.rate|peso }}/hr</small></th>{% endfor %}</tr>
 {% for h in hours %}<tr><th>{{ hl(h) }}</th>{% for c in courts %}{% set s = grid[c.id][h] %}<td>
 {% if s.past %}<span class="chip past">Past</span>
@@ -810,21 +808,21 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 {% else %}<span class="chip {{ s.status }}">{{ s.status|capitalize }}</span>{% endif %}</td>{% endfor %}</tr>{% endfor %}</table></div>
 <p class="mut">Deposit to reserve a slot: {{ DEPOSIT }}% of the hourly rate (non-refundable). A pending slot is held for {{ HOLD }} minutes.</p>{% endif %}
 {% if mine %}<div class="box panel">
-<h3>&#10133; Add a court</h3>
+<h3>Add a court</h3>
 <p class="mut">Each court gets its own column on the calendar above.</p>
 <form class="inl" method="post" action="{{ url_for('add_court') }}">{{ csrf() }}<input type="hidden" name="venue_id" value="{{ v.id }}">
 <label>Name<input name="name" required maxlength="40" placeholder="Court 1"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label>
 <label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" placeholder="500"></label><button class="go">Add court</button></form>
 </div>
 <div class="panels">
-  <div class="box panel"><h3>&#9999;&#65039; Edit venue</h3>
+  <div class="box panel"><h3>Edit venue</h3>
     <form class="inl" method="post" action="{{ url_for('edit_venue', id=v.id) }}">{{ csrf() }}
       <label>Name<input name="name" required maxlength="80" value="{{ v.name }}"></label>
       <label>Address<input name="address" required maxlength="160" value="{{ v.address }}"></label>
       <label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="{{ v.open_h }}" required></label>
       <label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="{{ v.close_h }}" required></label>
       <button class="go">Save venue</button></form></div>
-  {% if courts %}<div class="box panel"><h3>&#127936; Courts and rates</h3>
+  {% if courts %}<div class="box panel"><h3>Courts and rates</h3>
     {% for c in courts %}<div class="court-row">
       <form class="inl" method="post" action="{{ url_for('edit_court', id=c.id) }}">{{ csrf() }}
         <label>{{ c.sport }}<input name="name" required maxlength="40" value="{{ c.name }}"></label>
@@ -836,7 +834,7 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 </div>{% endif %}{% endblock %}"""
 T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{% block c %}
 <div class="vhead sp-Futsal">
-  <span class="big">&#127942;</span><h1>Amateur ligas</h1>
+  <h1>Amateur ligas</h1>
   <p>Register your team before the slots fill up. {{ ligas|length }} upcoming liga{{ '' if ligas|length == 1 else 's' }}.</p>
 </div>
 <ol class="howliga">
@@ -844,7 +842,7 @@ T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{%
   <li>Type your team name</li>
   <li>Pay the registration fee to claim your spot</li>
 </ol>
-<div class="cards">{% for l in ligas %}<div class="card"><div class="vb sp-{{ l.sport }}">{{ ICON[l.sport] }}</div><span class="when">&#128197; Starts {{ l.starts }}</span>
+<div class="cards">{% for l in ligas %}<div class="card"><div class="vb sp-{{ l.sport }}">{{ ICON[l.sport] }}</div><span class="when">Starts {{ l.starts }}</span>
 <h3>{{ l.name }}</h3><p class="mut">{{ l.sport }} &middot; {{ l.vname }} &middot; starts {{ l.starts }}</p>
 <p>Registration fee <b class="price">{{ l.fee|peso }}</b> &middot; Teams {{ l.taken }}/{{ l.max_teams }}</p><div class="bar"><span style="width:{{ [100, (l.taken * 100 // l.max_teams)]|min }}%"></span></div>
 {% if teams[l.id] %}<details class="teams"><summary>Registered teams ({{ teams[l.id]|length }})</summary>
@@ -906,10 +904,10 @@ T["booked.html"] = """{% extends "base.html" %}{% block t %}Booked{% endblock %}
   <p class="cta"><a class="btn" href="{{ url_for('dash') }}">Go to my dashboard</a><a class="btn ghost" href="{{ url_for('play') }}">Book another court</a></p>
 </section>{% endblock %}"""
 T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %}{% block c %}
-<p class="eyebrow"><i></i> Hi, {{ user.name.split()[0] }}</p>
+<p class="eyebrow">Hi, {{ user.name.split()[0] }}</p>
 <h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1>
 {% if notes %}<div class="box">
-  <h3>&#128276; Notifications</h3>
+  <h3>Notifications</h3>
   <ul class="notes">{% for n in notes %}
     <li><span>{{ n.msg }}</span><small>{{ n.created }}</small></li>{% endfor %}
   </ul>
@@ -939,17 +937,17 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
   <div class="box stat"><small>Deposits paid</small><b>{{ paid|sum(attribute='deposit')|peso }}</b></div>
 </div>
 {% if next %}<h2>My upcoming games</h2><div class="cards">{% for n in next %}
-<a class="card" href="{{ url_for('booked', ref=n.ref) }}"><span class="when">&#128197; {{ 'Today' if n.day == today else n.day }} &middot; {{ hl(n.hour) }}</span>
+<a class="card" href="{{ url_for('booked', ref=n.ref) }}"><span class="when">{{ 'Today' if n.day == today else n.day }} &middot; {{ hl(n.hour) }}</span>
 <h3>{{ ICON[n.sport] }} {{ n.vname }}</h3><p class="mut">{{ n.cname }} &middot; {{ n.address }}</p><small>Ref {{ n.ref }}</small></a>{% endfor %}</div>{% endif %}
-{% if pend %}<p class="fl warnfl">&#9203; You have {{ pend|length }} unpaid reservation{{ '' if pend|length == 1 else 's' }}.
+{% if pend %}<p class="fl warnfl">You have {{ pend|length }} unpaid reservation{{ '' if pend|length == 1 else 's' }}.
   Pay within {{ HOLD }} minutes or the slot goes back on the calendar. <a href="{{ url_for('pay', ref=pend[0].ref) }}">Pay now &rarr;</a></p>{% endif %}
 <p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p>
 <h2>Booking history</h2>{{ bk(bks, none) }}
 {% elif user.role=='owner' %}
 <h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
-<div class="panels"><div class="box panel"><h3>&#127967; Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
+<div class="panels"><div class="box panel"><h3>Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
 <label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="8" required></label><label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="22" required></label><button class="go">Add venue</button></form></div>
-{% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
+{% if venues %}<div class="box panel"><h3>Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
 <label>Name<input name="name" required maxlength="80"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label><label>Start date<input type="date" name="starts" min="{{ today }}" required></label>
 <label>Fee per team (PHP)<input name="fee" required inputmode="decimal"></label><label>Team limit<input type="number" name="max_teams" min="2" max="64" value="8" required></label><button class="go">Create liga</button></form></div>{% endif %}</div>
 {% if venues %}<h2>My ligas</h2><div class="scroll"><table><tr><th>Liga</th><th>Sport</th><th>Venue</th><th>Starts</th><th>Fee</th><th>Teams</th></tr>{% for l in ligas %}<tr><td>{{ l.name }}</td><td>{{ l.sport }}</td><td>{{ l.vname }}</td><td>{{ l.starts }}</td><td>{{ l.fee|peso }}</td><td>{{ l.taken }}/{{ l.max_teams }}
@@ -964,20 +962,20 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <td>{% if u.role!='admin' %}<form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}"""
 T["play.html"] = """{% extends "base.html" %}{% block t %}Book a court{% endblock %}{% block c %}
 {% with step=1 %}{% include "steps.html" %}{% endwith %}
-<h1>&#127942; What do you want to play?</h1><p class="mut">Step 1 of 3 &middot; choose a type of court. Next you will pick a day and a time.</p>
+<h1>What do you want to play?</h1><p class="mut">Step 1 of 3 &middot; choose a type of court. Next you will pick a day and a time.</p>
 <div class="cards">{% for s in SPORTS %}{% set r = rows.get(s) %}{% if r %}<a class="card" href="{{ url_for('play_sport', sport=s) }}"><div class="vb sp-{{ s }}">{{ ICON[s] }}</div><h3>{{ s }}</h3>
 <p class="mut">{{ r.courts }} court{{ '' if r.courts==1 else 's' }} in {{ r.venues }} venue{{ '' if r.venues==1 else 's' }}</p><p><b class="price">from {{ r.low|peso }}/hr</b></p><span class="btn sm">Choose {{ s }} &rarr;</span></a>
 {% else %}<div class="card" style="opacity:.55"><div class="vb sp-{{ s }}">{{ ICON[s] }}</div><h3>{{ s }}</h3><p class="mut">No courts listed yet.</p></div>{% endif %}{% endfor %}</div>{% endblock %}"""
 T["play_sport.html"] = """{% extends "base.html" %}{% block t %}Book {{ sport }}{% endblock %}{% block c %}
 {% with step=2 %}{% include "steps.html" %}{% endwith %}
 <div class="vhead sp-{{ sport }}"><span class="big">{{ ICON[sport] }}</span><h1>{{ sport }} courts</h1><p>Step 2 of 3 &middot; pick a day, then click a time to reserve it.</p></div>
-{% if not user %}<p class="box">&#128274; <a href="{{ url_for('login', next=request.full_path) }}">Log in</a> or <a href="{{ url_for('register') }}">sign up as a Team Captain</a> to book. You can browse times first.</p>
+{% if not user %}<p class="box"><a href="{{ url_for('login', next=request.full_path) }}">Log in</a> or <a href="{{ url_for('register') }}">sign up as a Team Captain</a> to book. You can browse times first.</p>
 {% elif user.role!='captain' %}<p class="box">You are logged in as a <b>{{ user.role }}</b>. Only <b>Team Captain</b> accounts can book courts. Sign up with another email as a Team Captain.</p>{% endif %}
 <div class="tabs">{% for d in days %}<a class="{{ 'on' if d.iso==day }}" href="{{ url_for('play_sport', sport=sport, day=d.iso) }}">{{ d.label }}</a>{% endfor %}</div>
 <form class="row" method="get"><label>Other date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go sm">Go</button></form>
-{% for o in out %}<div class="box"><h2 style="margin-top:0">{{ o.v.name }}</h2><p class="mut">&#128205; {{ o.v.address }} &middot; open {{ hl(o.v.open_h) }} to {{ hl(o.v.close_h) }}</p>
+{% for o in out %}<div class="box"><h2 style="margin-top:0">{{ o.v.name }}</h2><p class="mut">{{ o.v.address }} &middot; open {{ hl(o.v.open_h) }} to {{ hl(o.v.close_h) }}</p>
 {% for k in o.courts %}<h3>{{ ICON[sport] }} {{ k.c.name }} <small>&middot; {{ k.c.rate|peso }}/hr &middot; deposit {{ ((k.c.rate*DEPOSIT+50)//100)|peso }}</small></h3>
-{% if k.slots %}{% for part, lo_h, hi_h in [('&#127749; Morning', 0, 12), ('&#9728;&#65039; Afternoon', 12, 17), ('&#127769; Evening', 17, 24)] %}
+{% if k.slots %}{% for part, lo_h, hi_h in [('Morning', 0, 12), ('Afternoon', 12, 17), ('Evening', 17, 24)] %}
 {% set ps = k.slots|selectattr('hour', 'ge', lo_h)|selectattr('hour', 'lt', hi_h)|list %}{% if ps %}
 <p class="part">{{ part|safe }}</p><div class="slots">{% for s in ps %}{% if s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><button class="chip open" title="Reserve {{ hl(s.hour) }}">{{ hl(s.hour) }}</button></form>
 {% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">{{ hl(s.hour) }}</a>
