@@ -152,6 +152,14 @@ class T(unittest.TestCase):
         o = A.app.test_client(); self.reg(o, "Hours Owner", "hours@x.ph", "owner"); n = lambda: A.sqlite3.connect(A.DB).execute("select count(*) from venues").fetchone()[0]; before = n()
         for oh, ch in (("10", "8"), ("8", "99999"), ("0", "0"), ("-3", "5")): self.post(o, "/owner/venue", name="Hours Hall", address="Tagum", open_h=oh, close_h=ch)
         self.assertEqual(n(), before); self.post(o, "/owner/venue", name="Hours Hall", address="Tagum", open_h="0", close_h="24"); self.assertEqual(n(), before + 1)
+        # AM/PM dropdowns, and a 12 AM to 12 AM venue is shown as open 24 hours
+        d = o.get("/dashboard").get_data(as_text=True)
+        for t in ("12:00 AM (midnight)", "1:00 AM", "11:00 AM", "12:00 PM (noon)", "11:00 PM", "12:00 AM (midnight, end of day)", 'value="24"'): self.assertIn(t, d)
+        self.assertNotIn('type="number" name="open_h"', d)
+        hid = A.sqlite3.connect(A.DB).execute("select id from venues where name='Hours Hall'").fetchone()[0]
+        self.assertIn("Open 24 hours", o.get("/venue/%d" % hid).get_data(as_text=True))
+        self.post(o, "/owner/venue", name="Day Hall", address="Tagum", open_h="13", close_h="23")
+        self.assertIn("Open 1:00 PM to 11:00 PM", o.get("/venue/%d" % (hid + 1)).get_data(as_text=True))
         # book -> pay -> confirmation page with receipt, dashboard shows it under upcoming games
         k = A.app.test_client(); self.reg(k, "Cap Four", "c4@x.ph", "captain"); db = sqlite3.connect(A.DB)
         sid = db.execute("select id from slots where day=? and status='open' and hour=9", (day,)).fetchone()
