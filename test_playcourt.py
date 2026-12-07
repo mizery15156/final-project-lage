@@ -135,7 +135,7 @@ class T(unittest.TestCase):
         if has:
             self.assertIn("<model-viewer", body); self.assertIn("ajax.googleapis.com", r.headers["Content-Security-Policy"]); self.assertIn('nonce="' + re.search(r"nonce-([\w-]+)", r.headers["Content-Security-Policy"]).group(1) + '"', body)
             g = c.get("/static/models/tickleballs.glb", headers={"Range": "bytes=0-3"}); self.assertEqual((g.status_code, g.get_data()), (206, b"glTF")); g.close()
-            self.assertIn("3D Tour", c.get("/").get_data(as_text=True))
+            self.assertIn("3D court tour", c.get("/").get_data(as_text=True))
         else: self.assertIn("not installed", body)
         home = A.app.test_client().get("/"); self.assertNotIn("ajax.googleapis.com", home.headers["Content-Security-Policy"])  # strict CSP everywhere else
         self.assertEqual(c.get("/static/nope.glb").status_code, 404)
@@ -154,7 +154,7 @@ class T(unittest.TestCase):
         self.assertEqual(n(), before); self.post(o, "/owner/venue", name="Hours Hall", address="Tagum", open_h="0", close_h="24"); self.assertEqual(n(), before + 1)
         # AM/PM dropdowns, and a 12 AM to 12 AM venue is shown as open 24 hours
         d = o.get("/dashboard").get_data(as_text=True)
-        for t in ("12:00 AM (midnight)", "1:00 AM", "11:00 AM", "12:00 PM (noon)", "11:00 PM", "12:00 AM (midnight, end of day)", 'value="24"'): self.assertIn(t, d)
+        for x in ("12:00 AM (midnight)", "1:00 AM", "11:00 AM", "12:00 PM (noon)", "11:00 PM", "12:00 AM (midnight, end of day)", 'value="24"'): self.assertIn(x, d)
         self.assertNotIn('type="number" name="open_h"', d)
         hid = A.sqlite3.connect(A.DB).execute("select id from venues where name='Hours Hall'").fetchone()[0]
         self.assertIn("Open 24 hours", o.get("/venue/%d" % hid).get_data(as_text=True))
