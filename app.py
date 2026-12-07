@@ -30,6 +30,9 @@ SPORTS = ["Basketball", "Badminton", "Futsal", "Pickleball"]
 TS = "%Y-%m-%d %H:%M:%S"
 ICON = {"Basketball": "\U0001F3C0", "Badminton": "\U0001F3F8", "Futsal": "\u26BD", "Pickleball": "\U0001F3D3"}
 
+# Barangay centers for the "no GPS" fallback. Add more: copy each barangay's lat/lng from Google Maps.
+BARANGAYS = {"Tagum City center": (7.4478, 125.8078)}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
   pw TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN('captain','owner','admin')), active INTEGER NOT NULL DEFAULT 1);
@@ -112,6 +115,19 @@ def tofloat(x, lo, hi):
     try: v = float(str(x).strip())
     except (TypeError, ValueError): return None
     return v if lo <= v <= hi else None   # also rejects nan/inf
+def parse_coords(text):
+    """Pull (lat, lng) from a pasted Google Maps link or a plain '7.4478, 125.8078'."""
+    t = str(text or "")[:300]
+    for pat in (r"@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)",
+                r"!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)",
+                r"[?&](?:q|ll|query)=(-?\d{1,2}\.\d+)(?:,|%2C)(-?\d{1,3}\.\d+)",
+                r"^\s*(-?\d{1,2}\.\d+)\s*[, ]\s*(-?\d{1,3}\.\d+)\s*$"):
+        m = re.search(pat, t)
+        if m:
+            lat, lng = tofloat(m[1], -90, 90), tofloat(m[2], -180, 180)
+            if lat is not None and lng is not None:
+                return lat, lng
+    return None
 def like(s): return "%" + re.sub(r"([\\%_])", r"\\\1", s) + "%"   # LIKE pattern with wildcards escaped
 def pw_err(pw, confirm):
     return ("Password must be 8-100 characters." if not 8 <= len(pw) <= 100 else
@@ -225,7 +241,7 @@ def _sec(r):
 @app.context_processor
 def _ctx():
     return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE, initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
+                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE, initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON, BARANGAYS=BARANGAYS, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
 def need(*roles):
@@ -258,6 +274,12 @@ def home():
     vs = q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v JOIN courts c ON c.venue_id=v.id "
            + ("WHERE " + " AND ".join(where) + " " if where else "") + "GROUP BY v.id "
            + ("HAVING MIN(c.rate)<=? " if mx and mx > 0 else "") + "ORDER BY v.name", *(a + ([mx * 100] if mx and mx > 0 else [])))
+    lat, lng = tofloat(request.args.get("lat"), -90, 90), tofloat(request.args.get("lng"), -180, 180)
+    vs = [dict(v) for v in vs]
+    if lat is not None and lng is not None:
+        for v in vs:
+            v["km"] = km(lat, lng, v["lat"], v["lng"]) if v["lat"] is not None else None
+        vs.sort(key=lambda v: (v["km"] is None, v["km"] or 0))
     stats = one("SELECT (SELECT COUNT(*) FROM venues) venues, (SELECT COUNT(*) FROM courts) courts, (SELECT COUNT(*) FROM ligas WHERE starts>=?) ligas", today().isoformat())
     return render_template("home.html", venues=vs, sport=sport, stats=stats, find=find, mx=mx if mx and mx > 0 else None)
 
@@ -472,6 +494,8 @@ def discover():
     """Discoveries: venues near you (browser location), popular this month, recently viewed, newly added."""
     a = request.args; sport = a.get("sport"); sport = sport if sport in SPORTS else None
     lat, lng = tofloat(a.get("lat"), -90, 90), tofloat(a.get("lng"), -180, 180)
+    if lat is None and a.get("brgy") in BARANGAYS:
+        lat, lng = BARANGAYS[a.get("brgy")]
     rad = toint(a.get("r")); rad = rad if rad in (5, 10, 25, 50) else 10
     vs = venue_cards(sport); by = {v["id"]: v for v in vs}; near, far = None, False
     if lat is not None and lng is not None:
@@ -493,9 +517,13 @@ def venue_location(id):
     if f.get("clear"):
         ex("UPDATE venues SET lat=NULL, lng=NULL WHERE id=?", v["id"]); flash("Location removed. The venue no longer shows in \"Near you\".", "ok")
     else:
-        lat, lng = tofloat(f.get("lat"), -90, 90), tofloat(f.get("lng"), -180, 180)
-        if lat is None or lng is None: flash("Enter a latitude (-90 to 90) and longitude (-180 to 180), or press \"Use my current location\".", "err")
-        else: ex("UPDATE venues SET lat=?, lng=? WHERE id=?", round(lat, 6), round(lng, 6), v["id"]); flash("Location saved. Players nearby can now find this venue in Discoveries.", "ok")
+        pair = parse_coords(f.get("maplink"))
+        lat, lng = pair if pair else (tofloat(f.get("lat"), -90, 90), tofloat(f.get("lng"), -180, 180))
+        if lat is None or lng is None:
+            flash("Paste a full Google Maps link, or enter a latitude (-90 to 90) and longitude (-180 to 180), or press \"Use my current location\".", "err")
+        else:
+            ex("UPDATE venues SET lat=?, lng=? WHERE id=?", round(lat, 6), round(lng, 6), v["id"])
+            flash("Location saved. Players nearby can now find this venue in Discoveries.", "ok")
     return redirect(url_for("venue", id=v["id"]))
 
 # ---------------------------------------------------------------- dashboards
@@ -987,7 +1015,7 @@ navigator.geolocation.getCurrentPosition(function(p){var c=p.coords;
 if(fill){document.getElementById('lat').value=c.latitude.toFixed(6);document.getElementById('lng').value=c.longitude.toFixed(6);
 out.textContent='Filled in. Press Save location.';b.disabled=false;return}
 var u=new URL(location.href);u.searchParams.set('lat',c.latitude.toFixed(3));u.searchParams.set('lng',c.longitude.toFixed(3));
-location.href=u.pathname+u.search+'#near'},
+location.href=u.pathname+u.search+(b.getAttribute('data-hash')||'#near')},
 function(e){b.disabled=false;out.textContent=e.code===1?'Location access was blocked. Allow it in your browser settings, or search by barangay instead.':'We could not find your location. Try again, or search by barangay instead.'},
 {enableHighAccuracy:true,timeout:12000,maximumAge:60000})})});
 </script></body></html>"""
@@ -1016,7 +1044,8 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
   <label>Max price per hour (PHP)<input type="number" name="max" min="1" value="{{ mx or '' }}" placeholder="Any"></label>
   <button class="go">Search</button>{% if find or mx %}<a href="{{ url_for('home', sport=sport) }}#venues">Clear</a>{% endif %}
 </form>
-<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p></a>
+<p><button type="button" class="btn ghost sm" data-geo="go" data-hash="#venues">&#128205; Sort by nearest</button> <span id="geo-msg" class="hint" role="status"></span></p>
+<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3>{% if v.km is defined and v.km is not none %}<p class="price">{{ ('%.1f km away' % v.km) if v.km >= 1 else ('%d m away' % (v.km * 1000)) }}</p>{% endif %}<p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p></a>
 {% else %}<p class="mut">{{ 'No venues match your search. Try another barangay or a higher price.' if find or mx else 'No venues listed yet.' }}</p>{% endfor %}</div>
 <section class="owner-cta box">
   <div>
@@ -1124,6 +1153,7 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 <p class="mut">{{ 'Saved. Players near this spot will see your venue under Discoveries &rarr; Near you.'|safe if v.lat is not none
   else 'Not set yet. Add it so nearby players find your venue in Discoveries. Easiest: stand at the venue and press the button.' }}</p>
 <form class="inl" method="post" action="{{ url_for('venue_location', id=v.id) }}">{{ csrf() }}
+<label>Paste a Google Maps link<input name="maplink" maxlength="300" placeholder="https://www.google.com/maps/@7.4478,125.8078,17z"></label>
 <label>Latitude<input id="lat" name="lat" inputmode="decimal" value="{{ v.lat if v.lat is not none else '' }}" placeholder="7.4478"></label>
 <label>Longitude<input id="lng" name="lng" inputmode="decimal" value="{{ v.lng if v.lng is not none else '' }}" placeholder="125.8078"></label>
 <button type="button" class="btn ghost" data-geo="fill">&#128205; Use my current location</button><button class="go">Save location</button></form>
@@ -1242,7 +1272,7 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p>
 <h2>Booking history</h2>{{ bk(bks, none) }}
 {% elif user.role=='owner' %}
-<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
+<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p>{% if v.lat is none %}<p class="mut">&#9888;&#65039; No location yet, so nearby players can't find this venue.</p>{% endif %}<p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
 <div class="panels"><div class="box panel"><h3>&#127967; Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
 <label>Opens<select name="open_h">{% for h, t in HOURS_OPEN %}<option value="{{ h }}"{{ ' selected' if h == 8 }}>{{ t }}</option>{% endfor %}</select></label><label>Closes<select name="close_h">{% for h, t in HOURS_CLOSE %}<option value="{{ h }}"{{ ' selected' if h == 22 }}>{{ t }}</option>{% endfor %}</select></label><button class="go">Add venue</button></form><p class="mut" style="margin:.6rem 0 0">Open 24 hours? Choose <b>12:00 AM (midnight)</b> to open and <b>12:00 AM (midnight, end of day)</b> to close.</p></div>
 {% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
@@ -1405,6 +1435,8 @@ T["discover.html"] = """{% extends "base.html" %}{% from "vc.html" import vcard 
   <p id="geo-msg" class="hint" role="status"></p></div>
   <button type="button" class="btn big" data-geo="go">&#128205; Use my location</button></div>
 <p class="mut">Rather not share it? <a href="{{ url_for('search') }}">Search by barangay or venue name</a>.</p>
+<form class="row" method="get">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
+<label>Or choose your barangay<select name="brgy">{% for b in BARANGAYS %}<option>{{ b }}</option>{% endfor %}</select></label><button class="go sm">Show venues</button></form>
 {% else %}
 <div class="row"><span class="mut">Within</span>{% for k in (5, 10, 25, 50) %}<a class="chip {{ 'open' if k == rad else 'booked' }}" href="{{ url_for('discover', sport=sport, r=k, **keep) }}#near">{{ k }} km</a>{% endfor %}
   <button type="button" class="btn ghost sm" data-geo="go">&#8635; Update my location</button></div><p id="geo-msg" class="hint" role="status"></p>
