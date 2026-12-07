@@ -5,7 +5,7 @@ Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD 
 Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
      PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
 """
-import os, re, secrets, sqlite3, sys
+import hashlib, os, re, secrets, sqlite3, sys
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UN
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_slot ON bookings(slot_id)
   WHERE slot_id IS NOT NULL AND status IN('pending','paid');
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, msg TEXT NOT NULL, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+  token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
 CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
 CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
@@ -83,6 +85,20 @@ def cents(x):
 def past(day, hour): return datetime.strptime(day, "%Y-%m-%d") + timedelta(hours=hour) <= local_now()
 def split_fee(dep):
     fee = int((Decimal(dep) * Decimal(str(FEE_PCT)) / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)); return fee, dep - fee
+
+# ---- account recovery helpers
+RESET_MIN = 60                                   # admin reset links work for 60 minutes, once
+CODE_ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # no 0/O or 1/I, easy to copy by hand
+def new_code():
+    s = "".join(secrets.choice(CODE_ABC) for _ in range(12)); return "-".join((s[:4], s[4:8], s[8:]))
+def norm_code(x): return re.sub(r"[^A-Z0-9]", "", str(x or "").upper())[:24]
+def tok_hash(t): return hashlib.sha256(str(t).encode()).hexdigest()   # reset tokens are stored hashed
+def initials(name):
+    parts = [p for p in str(name or "").split() if p]
+    return ((parts[0][0] + (parts[-1][0] if len(parts) > 1 else "")) if parts else "?").upper()
+def pw_err(pw, confirm):
+    return ("Password must be 8-100 characters." if not 8 <= len(pw) <= 100 else
+            "Passwords do not match." if pw != confirm else None)
 
 app = Flask(__name__)
 MODEL_REL = "models/tickleballs.glb"        # lives in static/models/ so Flask serves it at /static/models/tickleballs.glb
@@ -177,20 +193,21 @@ def _pre():
     g.nonce = secrets.token_urlsafe(16)   # per-request nonce so only our inline script may run
     if session.get("uid"):
         u = one("SELECT * FROM users WHERE id=? AND active=1", session["uid"])
-        if u: g.user = u
-        else: session.pop("uid", None)
+        if u and u["ver"] == session.get("ver", 0): g.user = u   # a password change logs out every other device
+        else: session.pop("uid", None); session.pop("ver", None)
     if request.method == "POST" and not secrets.compare_digest(request.form.get("t", "").encode(), session["t"].encode()): abort(400)
     expire()
 @app.after_request
 def _sec(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
                       "Content-Security-Policy": csp(g.get("nonce", ""), request.endpoint == "showcase")})
-    if g.get("user"): r.headers["Cache-Control"] = "no-store"   # never cache logged-in pages
+    if g.get("user") or request.endpoint in ("forgot", "reset", "recovery_code"):
+        r.headers["Cache-Control"] = "no-store"   # never cache logged-in or recovery pages
     return r
 @app.context_processor
 def _ctx():
     return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
+                peso=peso, hl=hl, initials=initials, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
 def need(*roles):
@@ -233,13 +250,15 @@ def register():
         pw = f.get("password", ""); confirm = f.get("confirm", ""); role = f.get("role")
         err = ("Enter your full name (2-60 characters)." if not 2 <= len(name) <= 60 else
                "Enter a valid email address." if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120 else
-               "Password must be 8-100 characters." if not 8 <= len(pw) <= 100 else
-               "Passwords do not match." if pw != confirm else
-               "Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None)
+               pw_err(pw, confirm) or
+               ("Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None))
         if not err:
             try:
-                ex("INSERT INTO users(name,email,pw,role) VALUES(?,?,?,?)", name, email, generate_password_hash(pw), role)
-                flash("Account created. Please log in.", "ok"); return redirect(url_for("login"))
+                code = new_code()
+                ex("INSERT INTO users(name,email,pw,role,recovery) VALUES(?,?,?,?,?)", name, email, generate_password_hash(pw), role,
+                   generate_password_hash(norm_code(code)))
+                session["newcode"] = code
+                flash("Account created. Save your recovery code, then log in.", "ok"); return redirect(url_for("recovery_code"))
             except sqlite3.IntegrityError: err = "That email is already registered."
         flash(err, "err")
     return render_template("register.html")
@@ -254,7 +273,8 @@ def login():
         good = check_password_hash(u["pw"] if u else DUMMY_HASH, request.form.get("password", "")) and bool(u and u["active"])
         if len(tries) >= 5: flash("Too many attempts. Try again in 5 minutes.", "err")
         elif good:
-            FAILS.pop(key, None); keep = session["t"]; session.clear(); session["t"] = keep; session["uid"] = u["id"]; session.permanent = True
+            FAILS.pop(key, None); keep = session["t"]; session.clear(); session["t"] = keep
+            session["uid"] = u["id"]; session["ver"] = u["ver"]; session.permanent = True
             return redirect(safe_next(request.args.get("next", "")))
         else:
             FAILS[key] = tries + [datetime.now()]
@@ -263,6 +283,105 @@ def login():
 
 @app.post("/logout")
 def logout(): session.clear(); return redirect(url_for("home"))
+
+# ---------------------------------------------------------------- forgot password + profile
+def finish_reset(d, uid, pw, how):
+    """Set a new password, issue a new recovery code, kill old sessions and reset links. Runs inside tx()."""
+    code = new_code()
+    d.execute("UPDATE users SET pw=?, recovery=?, ver=ver+1 WHERE id=?", (generate_password_hash(pw), generate_password_hash(norm_code(code)), uid))
+    d.execute("UPDATE resets SET used=1 WHERE user_id=? AND used=0", (uid,))
+    note(d, uid, "Your password was reset %s. You were logged out on other devices and given a new recovery code." % how)
+    return code
+
+@app.get("/recovery-code")
+def recovery_code():
+    """Shows a freshly issued recovery code exactly once."""
+    code = session.pop("newcode", None)
+    if not code: return redirect(url_for("profile") if g.user else url_for("login"))
+    return render_template("recovery.html", code=code)
+
+@app.route("/forgot", methods=["GET", "POST"])
+def forgot():
+    if g.user: return redirect(url_for("profile"))
+    if request.method == "POST":
+        f = request.form; email = f.get("email", "").strip().lower(); pw = f.get("password", "")
+        key = ("recover", email, request.remote_addr); prune_fails()
+        tries = [t for t in FAILS.get(key, []) if t > datetime.now() - timedelta(minutes=5)]
+        err = pw_err(pw, f.get("confirm", ""))
+        if len(tries) >= 5: flash("Too many attempts. Try again in 5 minutes.", "err")
+        elif err: flash(err, "err")
+        else:
+            u = one("SELECT * FROM users WHERE email=?", email)
+            good = check_password_hash(u["recovery"] if u and u["recovery"] else DUMMY_HASH, norm_code(f.get("code"))) \
+                and bool(u and u["active"] and u["recovery"])
+            if good:
+                FAILS.pop(key, None)
+                with tx() as d: session["newcode"] = finish_reset(d, u["id"], pw, "with your recovery code")
+                flash("Password changed! Your old recovery code no longer works. Save this new one, then log in.", "ok")
+                return redirect(url_for("recovery_code"))
+            FAILS[key] = tries + [datetime.now()]
+            flash("That email and recovery code do not match. Lost your code? Ask the PlayCourt admin for a reset link.", "err")
+    return render_template("forgot.html")
+
+@app.route("/reset/<token>", methods=["GET", "POST"])
+def reset(token):
+    """One-time link the admin creates for someone who lost their recovery code."""
+    r = one("SELECT r.id, r.user_id, u.name, u.email FROM resets r JOIN users u ON u.id=r.user_id "
+            "WHERE r.token=? AND r.used=0 AND r.expires>? AND u.active=1", tok_hash(token[:100]), now())
+    if r and request.method == "POST":
+        pw = request.form.get("password", ""); err = pw_err(pw, request.form.get("confirm", ""))
+        if err: flash(err, "err")
+        else:
+            with tx() as d:
+                if d.execute("UPDATE resets SET used=1 WHERE id=? AND used=0", (r["id"],)).rowcount != 1: abort(400)
+                session["newcode"] = finish_reset(d, r["user_id"], pw, "with a link from the admin")
+            session.pop("uid", None)
+            flash("Password changed! Save your new recovery code, then log in.", "ok")
+            return redirect(url_for("recovery_code"))
+    return render_template("reset.html", r=r)
+
+@app.route("/profile", methods=["GET", "POST"])
+@need()
+def profile():
+    u = g.user
+    if request.method == "POST":
+        f = request.form; do = f.get("do"); cur_ok = check_password_hash(u["pw"], f.get("current", "")); err = None
+        if do == "details":
+            name = f.get("name", "").strip(); email = f.get("email", "").strip().lower(); phone = f.get("phone", "").strip()
+            err = ("Enter your full name (2-60 characters)." if not 2 <= len(name) <= 60 else
+                   "Enter a valid email address." if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120 else
+                   "Enter a valid mobile number, e.g. 0917 123 4567." if phone and not re.fullmatch(r"\+?[0-9][0-9 ()-]{6,19}", phone) else
+                   "Enter your current password to change your email." if email != u["email"] and not cur_ok else None)
+            if not err:
+                try:
+                    ex("UPDATE users SET name=?, email=?, phone=? WHERE id=?", name, email, phone or None, u["id"])
+                    flash("Profile saved.", "ok")
+                except sqlite3.IntegrityError: err = "That email is already used by another account."
+        elif do == "password":
+            pw = f.get("password", "")
+            err = "Your current password is wrong." if not cur_ok else pw_err(pw, f.get("confirm", ""))
+            if not err:
+                with tx() as d:
+                    d.execute("UPDATE users SET pw=?, ver=ver+1 WHERE id=?", (generate_password_hash(pw), u["id"]))
+                    note(d, u["id"], "Your password was changed. Other devices were logged out.")
+                session["ver"] = u["ver"] + 1   # stay logged in here
+                flash("Password changed. You were logged out on other devices.", "ok")
+        elif do == "recovery":
+            if not cur_ok: err = "Your current password is wrong."
+            else:
+                code = new_code(); ex("UPDATE users SET recovery=? WHERE id=?", generate_password_hash(norm_code(code)), u["id"])
+                session["newcode"] = code; flash("New recovery code created. Your old code no longer works.", "ok")
+                return redirect(url_for("recovery_code"))
+        else: abort(400)
+        if err: flash(err, "err")
+        return redirect(url_for("profile"))
+    if u["role"] == "captain":
+        st = one("SELECT COUNT(*) a, COALESCE(SUM(status='paid'),0) b FROM bookings WHERE user_id=?", u["id"]); stats = [("Bookings", st["a"]), ("Confirmed", st["b"])]
+    elif u["role"] == "owner":
+        stats = [("Venues", one("SELECT COUNT(*) FROM venues WHERE owner_id=?", u["id"])[0]),
+                 ("Paid bookings", one("SELECT COUNT(*) FROM bookings WHERE owner_id=? AND status='paid'", u["id"])[0])]
+    else: stats = [("Users", one("SELECT COUNT(*) FROM users")[0]), ("Paid bookings", one("SELECT COUNT(*) FROM bookings WHERE status='paid'")[0])]
+    return render_template("profile.html", stats=stats)
 
 # ---------------------------------------------------------------- dashboards
 def income(owner_id=None, month=None):
@@ -300,7 +419,7 @@ def dash():
         x["tot"] = one("SELECT COUNT(*) n, COALESCE(SUM(deposit),0) gross, COALESCE(SUM(fee),0) fee, "
                        "COALESCE(SUM(CASE WHEN payout_at IS NULL THEN deposit-fee END),0) due, "
                        "COALESCE(SUM(CASE WHEN payout_at IS NOT NULL THEN deposit-fee END),0) sent FROM bookings WHERE status='paid'")
-        x["users"] = q("SELECT * FROM users ORDER BY role, name")
+        x["users"] = q("SELECT * FROM users ORDER BY role, name"); x["resetlink"] = session.pop("resetlink", None)
         x["bks"] = q("SELECT b.*, o.name oname FROM bookings b JOIN users o ON o.id=b.owner_id WHERE b.status='paid' ORDER BY b.id DESC")
     return render_template("dash.html", notes=notes, **x)
 
@@ -488,6 +607,22 @@ def toggle_user(id):
     else: ex("UPDATE users SET active=1-active WHERE id=?", id); flash("Account updated.", "ok")
     return redirect(url_for("dash"))
 
+@app.post("/admin/user/<int:id>/reset")
+@need("admin")
+def admin_reset(id):
+    """Creates a one-time password reset link for a user who lost their recovery code."""
+    u = one("SELECT * FROM users WHERE id=?", id) or abort(404)
+    if u["role"] == "admin": flash("Administrators change their password from their own profile.", "err"); return redirect(url_for("dash"))
+    t = secrets.token_urlsafe(24)
+    with tx() as d:
+        d.execute("UPDATE resets SET used=1 WHERE user_id=? AND used=0", (id,))
+        d.execute("INSERT INTO resets(user_id,token,expires) VALUES(?,?,?)",
+                  (id, tok_hash(t), (local_now() + timedelta(minutes=RESET_MIN)).strftime(TS)))
+    link = url_for("reset", token=t, _external=True)
+    if os.environ.get("PLAYCOURT_HTTPS") == "1": link = link.replace("http://", "https://", 1)
+    session["resetlink"] = {"name": u["name"], "email": u["email"], "url": link}
+    return redirect(url_for("dash") + "#users")
+
 @app.post("/admin/payout/<int:id>")
 @need("admin")
 def payout(id):
@@ -619,17 +754,61 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .pwb:hover{color:var(--lime)}
 .stage{border-radius:22px;overflow:hidden;border:1px solid #ffffff26;background:radial-gradient(circle at 50% 25%,#1b2a52,#070b14 70%);box-shadow:0 30px 70px -30px #8b5cf6aa}
 .stage model-viewer{display:block;width:100%;height:min(72vh,720px);--progress-bar-color:#c6ff3d;--progress-bar-height:5px}
+.hdr-r{display:flex;align-items:center;gap:.6rem}
+.dd{position:relative}.dd summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:.55rem;padding:.45rem .9rem;border-radius:12px;border:1px solid var(--line);background:#ffffff0c;font-weight:700;color:#dfe8ff;user-select:none;transition:border-color .2s,background .2s}
+.dd summary::-webkit-details-marker{display:none}.dd summary:hover,.dd[open] summary{border-color:var(--lime);background:#ffffff14}
+.dd-panel{position:absolute;right:0;top:calc(100% + .55rem);min-width:240px;padding:.45rem;border-radius:16px;background:#0e1526f7;border:1px solid #ffffff26;box-shadow:0 24px 50px -16px #000d;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);display:grid;gap:.1rem;animation:rise .18s both;z-index:40}
+.dd-panel a,.dd-panel button{display:flex;align-items:center;gap:.65rem;width:100%;padding:.55rem .75rem;border-radius:10px;color:#dfe8ff;text-decoration:none;font:inherit;font-weight:600;background:none;border:0;cursor:pointer;text-align:left}
+.dd-panel a span,.dd-panel button span{width:1.3rem;text-align:center}.dd-panel a:hover,.dd-panel button:hover{background:#ffffff12;color:var(--lime)}
+.dd-panel a.on{background:#c6ff3d14;color:var(--lime)}.dd-panel hr{border:0;border-top:1px solid var(--line);margin:.3rem .2rem}.dd-panel form{margin:0}
+.dd-panel .danger{color:#ff9aa5}.dd-panel .danger:hover{color:var(--red);background:#ff6b7a14}
+.burger{display:inline-grid;gap:3px}.burger i{display:block;width:16px;height:2px;border-radius:2px;background:currentColor;transition:transform .2s,opacity .2s}
+.dd[open] .burger i:nth-child(1){transform:translateY(5px) rotate(45deg)}.dd[open] .burger i:nth-child(2){opacity:0}.dd[open] .burger i:nth-child(3){transform:translateY(-5px) rotate(-45deg)}
+.dd.prof summary{padding:.25rem .7rem .25rem .25rem;border-radius:99px}.caret{font-size:.7rem;color:var(--mut);transition:transform .2s}.dd[open] .caret{transform:rotate(180deg)}
+.av{display:inline-grid;place-items:center;width:2rem;height:2rem;border-radius:50%;background:linear-gradient(135deg,var(--vi),var(--pk));color:#fff;font-weight:900;font-size:.82rem;flex:none}
+.av.lg{width:4.6rem;height:4.6rem;font-size:1.7rem;box-shadow:0 10px 30px -10px #ff3d9a99}
+.pmeta{display:grid;gap:.2rem;padding:.5rem .75rem .4rem}.pmeta small{overflow-wrap:anywhere}.pmeta .chip{min-width:0;margin-top:.2rem}
+.phead{display:flex;flex-wrap:wrap;align-items:center;gap:1.2rem;padding:1.4rem}.phead h1{margin:0}.phead .stats{flex:1 1 260px;grid-template-columns:repeat(auto-fit,minmax(110px,1fr))}.phead .stat{margin:0}
+.panels form.f{max-width:none;padding:0;background:none;border:0}.hint{font-size:.82rem;color:var(--mut);font-weight:500}
+.code{font:800 clamp(1.3rem,5vw,1.9rem) ui-monospace,Consolas,monospace;letter-spacing:.14em;text-align:center;padding:1.1rem;margin:1rem 0;border-radius:14px;border:1px dashed #c6ff3d88;background:#c6ff3d0d;color:var(--lime);user-select:all;overflow-wrap:anywhere}
+.copyrow{display:flex;gap:.5rem}.copyrow input{flex:1}.acts{display:flex;gap:.4rem;flex-wrap:wrap}.acts form{margin:0}
+.formlinks{display:flex;justify-content:space-between;flex-wrap:wrap;gap:.5rem;margin:0;font-size:.9rem}
+@media(max-width:600px){.mlabel,.pname,.hide-xs{display:none}.dd summary{padding:.5rem .7rem}.dd.prof summary{padding:.25rem .5rem .25rem .25rem}
+  .dd-panel{position:fixed;left:.75rem;right:.75rem;top:4.2rem;min-width:0}}
+@media print{.hdr-r{display:none!important}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
 T = {}
 T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a13">
 <title>{% block t %}PlayCourt{% endblock %} | PlayCourt</title><style>""" + CSS + """</style></head><body>
 <a class="skip" href="#main">Skip to content</a>
-<header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a><nav>
-<a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}">Venues</a><a href="{{ url_for('ligas') }}">Ligas</a>{% if HAS3D %}<a href="{{ url_for('showcase') }}">3D Tour</a>{% endif %}
-{% if user %}<a href="{{ url_for('dash') }}">{{ 'Admin' if user.role=='admin' else 'Dashboard' }}</a><span class="who">{{ user.name }}</span>
-<form method="post" action="{{ url_for('logout') }}" style="display:inline">{{ csrf() }}<button>Log out</button></form>
-{% else %}<a href="{{ url_for('login') }}">Log in</a><a class="btn" href="{{ url_for('register') }}">Sign up</a>{% endif %}</nav></header>
+{% set ep = request.endpoint %}
+<header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a>
+<div class="hdr-r">
+  {% if not user %}<a class="btn sm hide-xs" href="{{ url_for('register') }}">Sign up</a>{% endif %}
+  <details class="dd">
+    <summary aria-label="Menu"><span class="burger" aria-hidden="true"><i></i><i></i><i></i></span><span class="mlabel">Menu</span></summary>
+    <div class="dd-panel">
+      <a class="{{ 'on' if ep in ('play','play_sport') }}" href="{{ url_for('play') }}"><span>&#128197;</span> Book a court</a>
+      <a class="{{ 'on' if ep in ('home','venue') }}" href="{{ url_for('home') }}#venues"><span>&#127967;</span> Venues</a>
+      <a class="{{ 'on' if ep == 'ligas' }}" href="{{ url_for('ligas') }}"><span>&#127942;</span> Ligas</a>
+      {% if HAS3D %}<a class="{{ 'on' if ep == 'showcase' }}" href="{{ url_for('showcase') }}"><span>&#127955;</span> 3D court tour</a>{% endif %}
+      {% if user %}<hr><a class="{{ 'on' if ep == 'dash' }}" href="{{ url_for('dash') }}"><span>&#128202;</span> {{ 'Admin dashboard' if user.role=='admin' else 'Dashboard' }}</a>
+      {% else %}<hr><a class="{{ 'on' if ep == 'login' }}" href="{{ url_for('login') }}"><span>&#128273;</span> Log in</a>
+      <a class="{{ 'on' if ep == 'register' }}" href="{{ url_for('register') }}"><span>&#10024;</span> Sign up</a>{% endif %}
+    </div>
+  </details>
+  {% if user %}<details class="dd prof">
+    <summary aria-label="Profile menu"><span class="av">{{ initials(user.name) }}</span><span class="pname">{{ user.name.split()[0] }}</span><span class="caret" aria-hidden="true">&#9662;</span></summary>
+    <div class="dd-panel">
+      <div class="pmeta"><b>{{ user.name }}</b><small>{{ user.email }}</small><span><span class="chip role-{{ user.role }}">{{ user.role|capitalize }}</span></span></div><hr>
+      <a class="{{ 'on' if ep == 'profile' }}" href="{{ url_for('profile') }}"><span>&#128100;</span> My profile</a>
+      <a href="{{ url_for('profile') }}#password"><span>&#128274;</span> Change password</a>
+      <a class="{{ 'on' if ep == 'dash' }}" href="{{ url_for('dash') }}"><span>&#128202;</span> Dashboard</a><hr>
+      <form method="post" action="{{ url_for('logout') }}">{{ csrf() }}<button class="danger"><span>&#128682;</span> Log out</button></form>
+    </div>
+  </details>{% endif %}
+</div></header>
 <main id="main">{% for c,m in get_flashed_messages(with_categories=true) %}<p class="fl {{ c }}" role="status">{{ m }}</p>{% endfor %}{% block c %}{% endblock %}</main>
 <footer><nav class="fnav"><a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}#venues">Venues</a>
 <a href="{{ url_for('ligas') }}">Ligas</a>{% if not user %}<a href="{{ url_for('register') }}">List your venue</a>{% endif %}</nav>
@@ -638,6 +817,13 @@ T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><
 document.querySelectorAll('.pw .pwb').forEach(function(b){b.addEventListener('click',function(){
 var i=b.parentNode.querySelector('input'),s=i.type==='password';i.type=s?'text':'password';
 b.textContent=s?'Hide':'Show';b.setAttribute('aria-pressed',s)})});
+var dds=document.querySelectorAll('details.dd');
+dds.forEach(function(d){d.addEventListener('toggle',function(){if(d.open)dds.forEach(function(o){if(o!==d)o.open=false})})});
+document.addEventListener('click',function(e){dds.forEach(function(d){if(d.open&&!d.contains(e.target))d.open=false})});
+document.addEventListener('keydown',function(e){if(e.key==='Escape')dds.forEach(function(d){if(d.open){d.open=false;d.querySelector('summary').focus()}})});
+document.querySelectorAll('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
+var t=b.getAttribute('data-copy'),done=function(){b.textContent='Copied!';setTimeout(function(){b.textContent='Copy'},1800)};
+if(navigator.clipboard)navigator.clipboard.writeText(t).then(done);})});
 </script></body></html>"""
 T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
 <div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div><p class="eyebrow">Error {{ code }}</p>
@@ -731,6 +917,7 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
     <form class="f" method="post">{{ csrf() }}
       <label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@email.com"></label>
       <label>Password<span class="pw"><input type="password" name="password" required autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <p class="formlinks"><span></span><a href="{{ url_for('forgot') }}">Forgot password?</a></p>
       <button class="go">Log in</button>
     </form>
     <p class="mut">No account? <a href="{{ url_for('register') }}">Sign up</a></p>
@@ -890,9 +1077,14 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <div class="stats"><div class="box stat"><small>Paid transactions</small><b>{{ tot.n }}</b></div><div class="box stat"><small>Gross deposits</small><b>{{ tot.gross|peso }}</b></div><div class="box stat"><small>Platform fees ({{ FEE }}%)</small><b>{{ tot.fee|peso }}</b></div>
 <div class="box stat"><small>Owner payouts due</small><b>{{ tot.due|peso }}</b></div><div class="box stat"><small>Payouts released</small><b>{{ tot.sent|peso }}</b></div></div>
 <h2>Income per venue</h2>{{ report() }}{{ incm(inc) }}<h2>Platform income per month</h2>{{ monm(mon) }}<h2>Payouts</h2>{{ bk(bks, 'Owner') }}
-<h2>User accounts</h2><div class="scroll"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr>{% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td><span class="chip role-{{ u.role }}">{{ u.role|capitalize }}</span></td>
+<h2 id="users">User accounts</h2>
+{% if resetlink %}<div class="box tip"><h3>&#128273; Reset link for {{ resetlink.name }}</h3>
+  <p class="mut">Send this to {{ resetlink.email }}. It works once and expires in 60 minutes. Only share it with the account owner.</p>
+  <div class="copyrow"><input readonly value="{{ resetlink.url }}" aria-label="Reset link"><button type="button" class="go sm" data-copy="{{ resetlink.url }}">Copy</button></div></div>{% endif %}
+<div class="scroll"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr>{% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td><span class="chip role-{{ u.role }}">{{ u.role|capitalize }}</span></td>
 <td><span class="chip {{ 'paid' if u.active else 'closed' }}">{{ 'Active' if u.active else 'Disabled' }}</span></td>
-<td>{% if u.role!='admin' %}<form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}"""
+<td>{% if u.role!='admin' %}<div class="acts"><form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>
+<form method="post" action="{{ url_for('admin_reset', id=u.id) }}">{{ csrf() }}<button class="btn ghost sm" title="Create a one-time password reset link">Reset link</button></form></div>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}"""
 T["play.html"] = """{% extends "base.html" %}{% block t %}Book a court{% endblock %}{% block c %}
 {% with step=1 %}{% include "steps.html" %}{% endwith %}
 <h1>&#127942; What do you want to play?</h1><p class="mut">Step 1 of 3 &middot; choose a type of court. Next you will pick a day and a time.</p>
@@ -926,11 +1118,90 @@ T["showcase.html"] = """{% extends "base.html" %}{% block t %}3D court tour{% en
 <div class="cta"><a class="btn big" href="{{ url_for('play_sport', sport='Pickleball') }}">Book a pickleball court</a><a class="btn ghost big" href="{{ url_for('home') }}">Back to venues</a></div>
 <script type="module" nonce="{{ nonce }}" src="https://ajax.googleapis.com/ajax/libs/model-viewer/3.5.0/model-viewer.min.js"></script>
 {% else %}<p class="box mut">The 3D model is not installed. Put <b>tickleballs.glb</b> in <b>static/models/</b> and redeploy.</p>{% endif %}{% endblock %}"""
+T["pwfields.html"] = """<label>New password<span class="pw"><input type="password" name="password" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="At least 8 characters"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+<label>Confirm new password<span class="pw"><input type="password" name="confirm" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="Type it again"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>"""
+T["forgot.html"] = """{% extends "base.html" %}{% block t %}Forgot password{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Forgot your password?</h1>
+    <p class="mut">Enter your email and the recovery code you saved when you signed up, then choose a new password.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <label>Recovery code<input name="code" required maxlength="30" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" style="text-transform:uppercase;letter-spacing:.1em"></label>
+      {% include "pwfields.html" %}
+      <button class="go">Reset password</button>
+    </form>
+    <div class="box tip"><b>Lost your recovery code too?</b> Ask the PlayCourt admin to send you a one-time reset link.
+      After you log in, you can make a new code from <b>My profile</b>.</div>
+    <p class="mut"><a href="{{ url_for('login') }}">&larr; Back to log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}"""
+T["reset.html"] = """{% extends "base.html" %}{% block t %}Reset password{% endblock %}{% block c %}
+<div class="auth"><div class="auth-main">
+{% if r %}
+  <h1>Choose a new password</h1>
+  <p class="mut">Resetting the password for <b>{{ r.email }}</b>. This link works only once.</p>
+  <form class="f" method="post">{{ csrf() }}{% include "pwfields.html" %}<button class="go">Save new password</button></form>
+{% else %}
+  <h1>Link expired</h1>
+  <p class="mut">This reset link was already used or has expired. Ask the PlayCourt admin for a new one,
+    or use your <a href="{{ url_for('forgot') }}">recovery code</a>.</p>
+{% endif %}
+</div>{% include "auth_side.html" %}</div>{% endblock %}"""
+T["recovery.html"] = """{% extends "base.html" %}{% block t %}Your recovery code{% endblock %}{% block c %}
+<section class="done-pg">
+  <p class="tick" aria-hidden="true">&#128273;</p>
+  <h1>Save your recovery code</h1>
+  <p class="mut">If you ever forget your password, this code lets you reset it. <b>It is shown only once.</b>
+    Write it down, screenshot it, or keep it in your notes.</p>
+  <div class="box receipt">
+    <p class="code">{{ code }}</p>
+    <p class="cta" style="margin:0;justify-content:center"><button type="button" class="btn sm" data-copy="{{ code }}">Copy</button></p>
+  </div>
+  <p class="mut">Using the code makes a new one, so each code only works once.</p>
+  <p class="cta">{% if user %}<a class="btn" href="{{ url_for('profile') }}">I saved it, back to my profile</a>
+  {% else %}<a class="btn" href="{{ url_for('login') }}">I saved it, log in</a>{% endif %}</p>
+</section>{% endblock %}"""
+T["profile.html"] = """{% extends "base.html" %}{% block t %}My profile{% endblock %}{% block c %}
+<div class="box phead">
+  <span class="av lg" aria-hidden="true">{{ initials(user.name) }}</span>
+  <div><p class="eyebrow"><i></i> {{ user.role|capitalize }}</p><h1>{{ user.name }}</h1><p class="mut" style="margin:0">{{ user.email }}{% if user.phone %} &middot; {{ user.phone }}{% endif %}</p></div>
+  <div class="stats">{% for label, n in stats %}<div class="box stat"><small>{{ label }}</small><b>{{ n }}</b></div>{% endfor %}</div>
+</div>
+{% if not user.recovery %}<p class="fl warnfl">&#9888;&#65039; You don't have a recovery code yet. Create one below so you can reset your password if you forget it.</p>{% endif %}
+<div class="panels">
+  <div class="box panel"><h3>&#128100; Profile details</h3>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="details">
+      <label>Full name<input name="name" required maxlength="60" autocomplete="name" value="{{ user.name }}"></label>
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" value="{{ user.email }}"></label>
+      <label>Mobile number <span class="hint">(optional, so venues can reach you)</span><input type="tel" name="phone" maxlength="20" autocomplete="tel" value="{{ user.phone or '' }}" placeholder="0917 123 4567"></label>
+      <label>Current password <span class="hint">(only needed if you change your email)</span><span class="pw"><input type="password" name="current" maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <button class="go">Save changes</button>
+    </form></div>
+  <div class="box panel" id="password"><h3>&#128274; Change password</h3>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="password">
+      <label>Current password<span class="pw"><input type="password" name="current" required maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      {% include "pwfields.html" %}
+      <p class="hint" style="margin:0">Other devices will be logged out.</p>
+      <button class="go">Change password</button>
+    </form></div>
+  <div class="box panel"><h3>&#128273; Recovery code</h3>
+    <p class="mut">{{ 'You have a recovery code. Make a new one if you lost it or think someone saw it. The old code will stop working.' if user.recovery
+      else 'A recovery code lets you reset your password from the login page without the admin.' }}</p>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="recovery">
+      <label>Current password<span class="pw"><input type="password" name="current" required maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <button class="go">{{ 'Make a new recovery code' if user.recovery else 'Create recovery code' }}</button>
+    </form></div>
+</div>{% endblock %}"""
 app.jinja_loader = DictLoader(T)
 
 # ---------------------------------------------------------------- bootstrap
 def init(demo=False):
     c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL"); c.executescript(SCHEMA)
+    have = {r[1] for r in c.execute("PRAGMA table_info(users)")}   # upgrade databases made before these columns existed
+    for col, ddl in (("phone", "TEXT"), ("recovery", "TEXT"), ("ver", "INTEGER NOT NULL DEFAULT 0")):
+        if col not in have: c.execute("ALTER TABLE users ADD COLUMN %s %s" % (col, ddl))
     if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
         pw = os.environ.get("PLAYCOURT_ADMIN_PASSWORD") or secrets.token_urlsafe(9)
         c.execute("INSERT INTO users(name,email,pw,role) VALUES('Administrator','admin@playcourt.ph',?,'admin')", (generate_password_hash(pw),))
