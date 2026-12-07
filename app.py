@@ -5,12 +5,12 @@ Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD 
 Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
      PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
 """
-import os, re, secrets, sqlite3, sys
+import base64, hashlib, os, re, secrets, sqlite3, sys
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
-from flask import Flask, g, request, session, redirect, url_for, flash, render_template, abort
+from flask import Flask, g, request, session, redirect, url_for, flash, render_template, abort, Response
 from jinja2 import DictLoader
 from markupsafe import Markup
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UN
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_slot ON bookings(slot_id)
   WHERE slot_id IS NOT NULL AND status IN('pending','paid');
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, msg TEXT NOT NULL, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+  token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
 CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
 CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
@@ -84,12 +86,37 @@ def past(day, hour): return datetime.strptime(day, "%Y-%m-%d") + timedelta(hours
 def split_fee(dep):
     fee = int((Decimal(dep) * Decimal(str(FEE_PCT)) / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)); return fee, dep - fee
 
+# ---- account recovery helpers
+RESET_MIN = 60                                   # admin reset links work for 60 minutes, once
+CODE_ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # no 0/O or 1/I, easy to copy by hand
+def new_code():
+    s = "".join(secrets.choice(CODE_ABC) for _ in range(12)); return "-".join((s[:4], s[4:8], s[8:]))
+def norm_code(x): return re.sub(r"[^A-Z0-9]", "", str(x or "").upper())[:24]
+def tok_hash(t): return hashlib.sha256(str(t).encode()).hexdigest()   # reset tokens are stored hashed
+def initials(name):
+    parts = [p for p in str(name or "").split() if p]
+    return ((parts[0][0] + (parts[-1][0] if len(parts) > 1 else "")) if parts else "?").upper()
+UCOLS = "id,name,email,pw,role,active,phone,recovery,ver,bio,photo_v"   # every user column except the photo bytes
+def km(a_lat, a_lng, b_lat, b_lng):
+    """Great-circle distance in kilometres (haversine)."""
+    from math import radians, sin, cos, asin, sqrt
+    p1, p2 = radians(a_lat), radians(b_lat); dp, dl = p2 - p1, radians(b_lng - a_lng)
+    return 6371 * 2 * asin(sqrt(sin(dp / 2) ** 2 + cos(p1) * cos(p2) * sin(dl / 2) ** 2))
+def tofloat(x, lo, hi):
+    try: v = float(str(x).strip())
+    except (TypeError, ValueError): return None
+    return v if lo <= v <= hi else None   # also rejects nan/inf
+def like(s): return "%" + re.sub(r"([\\%_])", r"\\\1", s) + "%"   # LIKE pattern with wildcards escaped
+def pw_err(pw, confirm):
+    return ("Password must be 8-100 characters." if not 8 <= len(pw) <= 100 else
+            "Passwords do not match." if pw != confirm else None)
+
 app = Flask(__name__)
 MODEL_REL = "models/tickleballs.glb"        # lives in static/models/ so Flask serves it at /static/models/tickleballs.glb
 def model_path(): return os.path.join(app.static_folder, MODEL_REL)
 def csp(nonce, three_d=False):
     """Strict policy everywhere. Only /showcase may also load <model-viewer> from Google's CDN and fetch the GLB model."""
-    if not three_d: return "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s'; form-action 'self'; base-uri 'none'" % nonce
+    if not three_d: return "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s'; img-src 'self'; form-action 'self'; base-uri 'none'" % nonce
     return ("default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s' https://ajax.googleapis.com; img-src 'self' data: blob:; "
             "connect-src 'self' data: blob:; worker-src blob:; form-action 'self'; base-uri 'none'" % nonce)
 def _secret():
@@ -176,21 +203,23 @@ def _pre():
     g.user = None
     g.nonce = secrets.token_urlsafe(16)   # per-request nonce so only our inline script may run
     if session.get("uid"):
-        u = one("SELECT * FROM users WHERE id=? AND active=1", session["uid"])
-        if u: g.user = u
-        else: session.pop("uid", None)
+        u = one("SELECT " + UCOLS + " FROM users WHERE id=? AND active=1", session["uid"])
+        if u and u["ver"] == session.get("ver", 0): g.user = u   # a password change logs out every other device
+        else: session.pop("uid", None); session.pop("ver", None)
     if request.method == "POST" and not secrets.compare_digest(request.form.get("t", "").encode(), session["t"].encode()): abort(400)
     expire()
 @app.after_request
 def _sec(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
                       "Content-Security-Policy": csp(g.get("nonce", ""), request.endpoint == "showcase")})
-    if g.get("user"): r.headers["Cache-Control"] = "no-store"   # never cache logged-in pages
+    if request.endpoint == "avatar": return r   # photos carry their own cache header
+    if g.get("user") or request.endpoint in ("forgot", "reset", "recovery_code"):
+        r.headers["Cache-Control"] = "no-store"   # never cache logged-in or recovery pages
     return r
 @app.context_processor
 def _ctx():
     return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
+                peso=peso, hl=hl, initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
 def need(*roles):
@@ -233,13 +262,15 @@ def register():
         pw = f.get("password", ""); confirm = f.get("confirm", ""); role = f.get("role")
         err = ("Enter your full name (2-60 characters)." if not 2 <= len(name) <= 60 else
                "Enter a valid email address." if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120 else
-               "Password must be 8-100 characters." if not 8 <= len(pw) <= 100 else
-               "Passwords do not match." if pw != confirm else
-               "Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None)
+               pw_err(pw, confirm) or
+               ("Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None))
         if not err:
             try:
-                ex("INSERT INTO users(name,email,pw,role) VALUES(?,?,?,?)", name, email, generate_password_hash(pw), role)
-                flash("Account created. Please log in.", "ok"); return redirect(url_for("login"))
+                code = new_code()
+                ex("INSERT INTO users(name,email,pw,role,recovery) VALUES(?,?,?,?,?)", name, email, generate_password_hash(pw), role,
+                   generate_password_hash(norm_code(code)))
+                session["newcode"] = code
+                flash("Account created. Save your recovery code, then log in.", "ok"); return redirect(url_for("recovery_code"))
             except sqlite3.IntegrityError: err = "That email is already registered."
         flash(err, "err")
     return render_template("register.html")
@@ -254,7 +285,8 @@ def login():
         good = check_password_hash(u["pw"] if u else DUMMY_HASH, request.form.get("password", "")) and bool(u and u["active"])
         if len(tries) >= 5: flash("Too many attempts. Try again in 5 minutes.", "err")
         elif good:
-            FAILS.pop(key, None); keep = session["t"]; session.clear(); session["t"] = keep; session["uid"] = u["id"]; session.permanent = True
+            FAILS.pop(key, None); keep = session["t"]; session.clear(); session["t"] = keep
+            session["uid"] = u["id"]; session["ver"] = u["ver"]; session.permanent = True
             return redirect(safe_next(request.args.get("next", "")))
         else:
             FAILS[key] = tries + [datetime.now()]
@@ -263,6 +295,202 @@ def login():
 
 @app.post("/logout")
 def logout(): session.clear(); return redirect(url_for("home"))
+
+# ---------------------------------------------------------------- forgot password + profile
+def finish_reset(d, uid, pw, how):
+    """Set a new password, issue a new recovery code, kill old sessions and reset links. Runs inside tx()."""
+    code = new_code()
+    d.execute("UPDATE users SET pw=?, recovery=?, ver=ver+1 WHERE id=?", (generate_password_hash(pw), generate_password_hash(norm_code(code)), uid))
+    d.execute("UPDATE resets SET used=1 WHERE user_id=? AND used=0", (uid,))
+    note(d, uid, "Your password was reset %s. You were logged out on other devices and given a new recovery code." % how)
+    return code
+
+@app.get("/recovery-code")
+def recovery_code():
+    """Shows a freshly issued recovery code exactly once."""
+    code = session.pop("newcode", None)
+    if not code: return redirect(url_for("profile") if g.user else url_for("login"))
+    return render_template("recovery.html", code=code)
+
+@app.route("/forgot", methods=["GET", "POST"])
+def forgot():
+    if g.user: return redirect(url_for("profile"))
+    if request.method == "POST":
+        f = request.form; email = f.get("email", "").strip().lower(); pw = f.get("password", "")
+        key = ("recover", email, request.remote_addr); prune_fails()
+        tries = [t for t in FAILS.get(key, []) if t > datetime.now() - timedelta(minutes=5)]
+        err = pw_err(pw, f.get("confirm", ""))
+        if len(tries) >= 5: flash("Too many attempts. Try again in 5 minutes.", "err")
+        elif err: flash(err, "err")
+        else:
+            u = one("SELECT * FROM users WHERE email=?", email)
+            good = check_password_hash(u["recovery"] if u and u["recovery"] else DUMMY_HASH, norm_code(f.get("code"))) \
+                and bool(u and u["active"] and u["recovery"])
+            if good:
+                FAILS.pop(key, None)
+                with tx() as d: session["newcode"] = finish_reset(d, u["id"], pw, "with your recovery code")
+                flash("Password changed! Your old recovery code no longer works. Save this new one, then log in.", "ok")
+                return redirect(url_for("recovery_code"))
+            FAILS[key] = tries + [datetime.now()]
+            flash("That email and recovery code do not match. Lost your code? Ask the PlayCourt admin for a reset link.", "err")
+    return render_template("forgot.html")
+
+@app.route("/reset/<token>", methods=["GET", "POST"])
+def reset(token):
+    """One-time link the admin creates for someone who lost their recovery code."""
+    r = one("SELECT r.id, r.user_id, u.name, u.email FROM resets r JOIN users u ON u.id=r.user_id "
+            "WHERE r.token=? AND r.used=0 AND r.expires>? AND u.active=1", tok_hash(token[:100]), now())
+    if r and request.method == "POST":
+        pw = request.form.get("password", ""); err = pw_err(pw, request.form.get("confirm", ""))
+        if err: flash(err, "err")
+        else:
+            with tx() as d:
+                if d.execute("UPDATE resets SET used=1 WHERE id=? AND used=0", (r["id"],)).rowcount != 1: abort(400)
+                session["newcode"] = finish_reset(d, r["user_id"], pw, "with a link from the admin")
+            session.pop("uid", None)
+            flash("Password changed! Save your new recovery code, then log in.", "ok")
+            return redirect(url_for("recovery_code"))
+    return render_template("reset.html", r=r)
+
+@app.route("/profile", methods=["GET", "POST"])
+@need()
+def profile():
+    u = g.user
+    if request.method == "POST":
+        f = request.form; do = f.get("do"); cur_ok = check_password_hash(u["pw"], f.get("current", "")); err = None
+        if do == "details":
+            name = f.get("name", "").strip(); email = f.get("email", "").strip().lower(); phone = f.get("phone", "").strip()
+            bio = re.sub(r"\r\n?", "\n", f.get("bio", "")).strip(); bio = re.sub(r"\n{3,}", "\n\n", bio)
+            err = ("Enter your full name (2-60 characters)." if not 2 <= len(name) <= 60 else
+                   "Keep your description under 300 characters." if len(bio) > 300 else
+                   "Enter a valid email address." if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120 else
+                   "Enter a valid mobile number, e.g. 0917 123 4567." if phone and not re.fullmatch(r"\+?[0-9][0-9 ()-]{6,19}", phone) else
+                   "Enter your current password to change your email." if email != u["email"] and not cur_ok else None)
+            if not err:
+                try:
+                    ex("UPDATE users SET name=?, email=?, phone=?, bio=? WHERE id=?", name, email, phone or None, bio or None, u["id"])
+                    flash("Profile saved.", "ok")
+                except sqlite3.IntegrityError: err = "That email is already used by another account."
+        elif do == "password":
+            pw = f.get("password", "")
+            err = "Your current password is wrong." if not cur_ok else pw_err(pw, f.get("confirm", ""))
+            if not err:
+                with tx() as d:
+                    d.execute("UPDATE users SET pw=?, ver=ver+1 WHERE id=?", (generate_password_hash(pw), u["id"]))
+                    note(d, u["id"], "Your password was changed. Other devices were logged out.")
+                session["ver"] = u["ver"] + 1   # stay logged in here
+                flash("Password changed. You were logged out on other devices.", "ok")
+        elif do == "photo":
+            # the browser shrinks the picture to a 256px JPEG before upload (see base.html), so no image library is needed here
+            try: data = base64.b64decode(f.get("photo", ""), validate=True)
+            except (ValueError, TypeError): data = b""
+            if not (1000 <= len(data) <= 45_000 and data[:3] == b"\xff\xd8\xff" and data.rstrip(b"\0")[-2:] == b"\xff\xd9"):
+                err = "That picture could not be used. Choose a JPG or PNG photo and try again."
+            else:
+                ex("UPDATE users SET photo=?, photo_v=photo_v+1 WHERE id=?", sqlite3.Binary(data), u["id"]); flash("Profile picture updated.", "ok")
+        elif do == "photo_remove":
+            ex("UPDATE users SET photo=NULL, photo_v=0 WHERE id=?", u["id"]); flash("Profile picture removed.", "ok")
+        elif do == "recovery":
+            if not cur_ok: err = "Your current password is wrong."
+            else:
+                code = new_code(); ex("UPDATE users SET recovery=? WHERE id=?", generate_password_hash(norm_code(code)), u["id"])
+                session["newcode"] = code; flash("New recovery code created. Your old code no longer works.", "ok")
+                return redirect(url_for("recovery_code"))
+        else: abort(400)
+        if err: flash(err, "err")
+        return redirect(url_for("profile"))
+    if u["role"] == "captain":
+        st = one("SELECT COUNT(*) a, COALESCE(SUM(status='paid'),0) b FROM bookings WHERE user_id=?", u["id"]); stats = [("Bookings", st["a"]), ("Confirmed", st["b"])]
+    elif u["role"] == "owner":
+        stats = [("Venues", one("SELECT COUNT(*) FROM venues WHERE owner_id=?", u["id"])[0]),
+                 ("Paid bookings", one("SELECT COUNT(*) FROM bookings WHERE owner_id=? AND status='paid'", u["id"])[0])]
+    else: stats = [("Users", one("SELECT COUNT(*) FROM users")[0]), ("Paid bookings", one("SELECT COUNT(*) FROM bookings WHERE status='paid'")[0])]
+    return render_template("profile.html", stats=stats)
+
+# ---------------------------------------------------------------- people, search, discoveries
+def avatar_tag(u, cls=""):
+    """Profile picture if the user uploaded one, otherwise their initials. u needs id, name, photo_v."""
+    if u["photo_v"]:
+        return Markup('<img class="av %s" src="%s" alt="" loading="lazy">') % (cls, url_for("avatar", id=u["id"], v=u["photo_v"]))
+    return Markup('<span class="av %s" aria-hidden="true">%s</span>') % (cls, initials(u["name"]))
+
+def venue_cards(sport=None, owner=None):
+    """Venues (with at least one court) as dicts: sports list, lowest rate, location."""
+    where, a = [], []
+    if sport: where.append("v.id IN (SELECT venue_id FROM courts WHERE sport=?)"); a.append(sport)
+    if owner: where.append("v.owner_id=?"); a.append(owner)
+    return [dict(r) for r in q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v JOIN courts c ON c.venue_id=v.id "
+                                + ("WHERE " + " AND ".join(where) + " " if where else "") + "GROUP BY v.id ORDER BY v.name", *a)]
+
+@app.get("/avatar/<int:id>")
+def avatar(id):
+    r = one("SELECT photo FROM users WHERE id=? AND photo IS NOT NULL", id) or abort(404)
+    resp = Response(bytes(r["photo"]), mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"   # the URL changes (?v=) whenever the photo does
+    return resp
+
+@app.get("/u/<int:id>")
+def person(id):
+    """Public profile: picture, description, venues (owners) or liga teams (captains). Email and phone stay private."""
+    u = one("SELECT " + UCOLS + " FROM users WHERE id=?", id) or abort(404)
+    is_admin = bool(g.user and g.user["role"] == "admin"); is_me = bool(g.user and g.user["id"] == id)
+    if (u["role"] == "admin" or not u["active"]) and not (is_admin or is_me): abort(404)
+    teams = q("SELECT DISTINCT b.team, l.name lname, l.sport, l.starts FROM bookings b JOIN ligas l ON l.id=b.liga_id "
+              "WHERE b.user_id=? AND b.kind='liga' AND b.status='paid' ORDER BY l.starts DESC LIMIT 12", id)
+    games = one("SELECT COUNT(*) FROM bookings WHERE user_id=? AND kind='court' AND status='paid'", id)[0]
+    return render_template("person.html", p=u, venues=venue_cards(owner=id) if u["role"] == "owner" else [],
+                           teams=teams, games=games, is_me=is_me, is_admin=is_admin)
+
+@app.get("/search")
+def search():
+    s = request.args.get("q", "").strip()[:60]; res = None
+    if len(s) >= 2:
+        p = like(s); adm = bool(g.user and g.user["role"] == "admin"); E = " ESCAPE '\\'"
+        def people(role):
+            return q("SELECT u.id, u.name, u.role, u.bio, u.photo_v, (SELECT COUNT(*) FROM venues WHERE owner_id=u.id) nv FROM users u "
+                     "WHERE u.role=? AND u.active=1 AND (u.name LIKE ?" + E + (" OR u.email LIKE ?" + E if adm else "") + ") ORDER BY u.name LIMIT 20",
+                     *([role, p] + ([p] if adm else [])))
+        res = {
+            "venues": q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v LEFT JOIN courts c ON c.venue_id=v.id "
+                        "WHERE v.name LIKE ?" + E + " OR v.address LIKE ?" + E + " OR v.id IN (SELECT venue_id FROM courts WHERE sport LIKE ?" + E + ") "
+                        "GROUP BY v.id ORDER BY v.name LIMIT 20", p, p, p),
+            "courts": q("SELECT c.*, v.name vname, v.address FROM courts c JOIN venues v ON v.id=c.venue_id "
+                        "WHERE c.name LIKE ?" + E + " OR c.sport LIKE ?" + E + " ORDER BY c.sport, v.name, c.name LIMIT 30", p, p),
+            "owners": people("owner"), "players": people("captain"),
+            "ligas": q("SELECT l.*, v.name vname FROM ligas l JOIN venues v ON v.id=l.venue_id WHERE (l.name LIKE ?" + E + " OR l.sport LIKE ?" + E + ") "
+                       "AND l.starts>=? ORDER BY l.starts LIMIT 20", p, p, today().isoformat())}
+    return render_template("search.html", s=s, res=res, total=sum(len(v) for v in res.values()) if res else 0)
+
+@app.get("/discover")
+def discover():
+    """Discoveries: venues near you (browser location), popular this month, recently viewed, newly added."""
+    a = request.args; sport = a.get("sport"); sport = sport if sport in SPORTS else None
+    lat, lng = tofloat(a.get("lat"), -90, 90), tofloat(a.get("lng"), -180, 180)
+    rad = toint(a.get("r")); rad = rad if rad in (5, 10, 25, 50) else 10
+    vs = venue_cards(sport); by = {v["id"]: v for v in vs}; near, far = None, False
+    if lat is not None and lng is not None:
+        located = sorted(({**v, "km": km(lat, lng, v["lat"], v["lng"])} for v in vs if v["lat"] is not None), key=lambda v: v["km"])
+        near = [v for v in located if v["km"] <= rad]
+        if not near and located: near, far = located[:3], True   # nothing in range: show the closest few anyway
+    cut = (local_now() - timedelta(days=30)).strftime(TS)
+    pop = {r["venue_id"]: r["n"] for r in q("SELECT venue_id, COUNT(*) n FROM bookings WHERE status='paid' AND paid_at>=? GROUP BY venue_id", cut)}
+    popular = [{**v, "nbk": pop[v["id"]]} for v in sorted((v for v in vs if v["id"] in pop), key=lambda v: (-pop[v["id"]], v["name"]))[:6]]
+    seen = [by[i] for i in session.get("seen", []) if i in by]
+    newest = sorted(vs, key=lambda v: -v["id"])[:6]
+    keep = dict(lat="%.3f" % lat, lng="%.3f" % lng) if near is not None else {}
+    return render_template("discover.html", sport=sport, near=near, far=far, rad=rad, keep=keep, popular=popular, seen=seen, newest=newest)
+
+@app.post("/owner/venue/<int:id>/location")
+@need("owner")
+def venue_location(id):
+    v = own_venue(id); f = request.form
+    if f.get("clear"):
+        ex("UPDATE venues SET lat=NULL, lng=NULL WHERE id=?", v["id"]); flash("Location removed. The venue no longer shows in \"Near you\".", "ok")
+    else:
+        lat, lng = tofloat(f.get("lat"), -90, 90), tofloat(f.get("lng"), -180, 180)
+        if lat is None or lng is None: flash("Enter a latitude (-90 to 90) and longitude (-180 to 180), or press \"Use my current location\".", "err")
+        else: ex("UPDATE venues SET lat=?, lng=? WHERE id=?", round(lat, 6), round(lng, 6), v["id"]); flash("Location saved. Players nearby can now find this venue in Discoveries.", "ok")
+    return redirect(url_for("venue", id=v["id"]))
 
 # ---------------------------------------------------------------- dashboards
 def income(owner_id=None, month=None):
@@ -300,7 +528,7 @@ def dash():
         x["tot"] = one("SELECT COUNT(*) n, COALESCE(SUM(deposit),0) gross, COALESCE(SUM(fee),0) fee, "
                        "COALESCE(SUM(CASE WHEN payout_at IS NULL THEN deposit-fee END),0) due, "
                        "COALESCE(SUM(CASE WHEN payout_at IS NOT NULL THEN deposit-fee END),0) sent FROM bookings WHERE status='paid'")
-        x["users"] = q("SELECT * FROM users ORDER BY role, name")
+        x["users"] = q("SELECT " + UCOLS + " FROM users ORDER BY role, name"); x["resetlink"] = session.pop("resetlink", None)
         x["bks"] = q("SELECT b.*, o.name oname FROM bookings b JOIN users o ON o.id=b.owner_id WHERE b.status='paid' ORDER BY b.id DESC")
     return render_template("dash.html", notes=notes, **x)
 
@@ -323,7 +551,9 @@ def venue(id):
     for s in q("SELECT s.* FROM slots s JOIN courts c ON c.id=s.court_id WHERE c.venue_id=? AND s.day=?", id, day):
         grid[s["court_id"]][s["hour"]] = dict(s, past=past(day, s["hour"]))
     mine = bool(g.user and g.user["id"] == v["owner_id"])
-    return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts,
+    session["seen"] = ([id] + [i for i in session.get("seen", []) if i != id])[:6]   # "Recently viewed" in Discoveries
+    owner = one("SELECT id, name, photo_v, active FROM users WHERE id=?", v["owner_id"])
+    return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts, owner=owner,
                            grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **nav_days(d, lo, hi))
 
 @app.get("/showcase")
@@ -488,6 +718,22 @@ def toggle_user(id):
     else: ex("UPDATE users SET active=1-active WHERE id=?", id); flash("Account updated.", "ok")
     return redirect(url_for("dash"))
 
+@app.post("/admin/user/<int:id>/reset")
+@need("admin")
+def admin_reset(id):
+    """Creates a one-time password reset link for a user who lost their recovery code."""
+    u = one("SELECT * FROM users WHERE id=?", id) or abort(404)
+    if u["role"] == "admin": flash("Administrators change their password from their own profile.", "err"); return redirect(url_for("dash"))
+    t = secrets.token_urlsafe(24)
+    with tx() as d:
+        d.execute("UPDATE resets SET used=1 WHERE user_id=? AND used=0", (id,))
+        d.execute("INSERT INTO resets(user_id,token,expires) VALUES(?,?,?)",
+                  (id, tok_hash(t), (local_now() + timedelta(minutes=RESET_MIN)).strftime(TS)))
+    link = url_for("reset", token=t, _external=True)
+    if os.environ.get("PLAYCOURT_HTTPS") == "1": link = link.replace("http://", "https://", 1)
+    session["resetlink"] = {"name": u["name"], "email": u["email"], "url": link}
+    return redirect(url_for("dash") + "#users")
+
 @app.post("/admin/payout/<int:id>")
 @need("admin")
 def payout(id):
@@ -619,17 +865,90 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
 .pwb:hover{color:var(--lime)}
 .stage{border-radius:22px;overflow:hidden;border:1px solid #ffffff26;background:radial-gradient(circle at 50% 25%,#1b2a52,#070b14 70%);box-shadow:0 30px 70px -30px #8b5cf6aa}
 .stage model-viewer{display:block;width:100%;height:min(72vh,720px);--progress-bar-color:#c6ff3d;--progress-bar-height:5px}
+.hdr-r{display:flex;align-items:center;gap:.6rem}
+.dd{position:relative}.dd summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:.55rem;padding:.45rem .9rem;border-radius:12px;border:1px solid var(--line);background:#ffffff0c;font-weight:700;color:#dfe8ff;user-select:none;transition:border-color .2s,background .2s}
+.dd summary::-webkit-details-marker{display:none}.dd summary:hover,.dd[open] summary{border-color:var(--lime);background:#ffffff14}
+.dd-panel{position:absolute;right:0;top:calc(100% + .55rem);min-width:240px;padding:.45rem;border-radius:16px;background:#0e1526f7;border:1px solid #ffffff26;box-shadow:0 24px 50px -16px #000d;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);display:grid;gap:.1rem;animation:rise .18s both;z-index:40}
+.dd-panel a,.dd-panel button{display:flex;align-items:center;gap:.65rem;width:100%;padding:.55rem .75rem;border-radius:10px;color:#dfe8ff;text-decoration:none;font:inherit;font-weight:600;background:none;border:0;cursor:pointer;text-align:left}
+.dd-panel a span,.dd-panel button span{width:1.3rem;text-align:center}.dd-panel a:hover,.dd-panel button:hover{background:#ffffff12;color:var(--lime)}
+.dd-panel a.on{background:#c6ff3d14;color:var(--lime)}.dd-panel hr{border:0;border-top:1px solid var(--line);margin:.3rem .2rem}.dd-panel form{margin:0}
+.dd-panel .danger{color:#ff9aa5}.dd-panel .danger:hover{color:var(--red);background:#ff6b7a14}
+.burger{display:inline-grid;gap:3px}.burger i{display:block;width:16px;height:2px;border-radius:2px;background:currentColor;transition:transform .2s,opacity .2s}
+.dd[open] .burger i:nth-child(1){transform:translateY(5px) rotate(45deg)}.dd[open] .burger i:nth-child(2){opacity:0}.dd[open] .burger i:nth-child(3){transform:translateY(-5px) rotate(-45deg)}
+.dd.prof summary{padding:.25rem .7rem .25rem .25rem;border-radius:99px}.caret{font-size:.7rem;color:var(--mut);transition:transform .2s}.dd[open] .caret{transform:rotate(180deg)}
+.av{display:inline-grid;place-items:center;width:2rem;height:2rem;border-radius:50%;background:linear-gradient(135deg,var(--vi),var(--pk));color:#fff;font-weight:900;font-size:.82rem;flex:none}
+.av.lg{width:4.6rem;height:4.6rem;font-size:1.7rem;box-shadow:0 10px 30px -10px #ff3d9a99}
+.pmeta{display:grid;gap:.2rem;padding:.5rem .75rem .4rem}.pmeta small{overflow-wrap:anywhere}.pmeta .chip{min-width:0;margin-top:.2rem}
+.phead{display:flex;flex-wrap:wrap;align-items:center;gap:1.2rem;padding:1.4rem}.phead h1{margin:0}.phead .stats{flex:1 1 260px;grid-template-columns:repeat(auto-fit,minmax(110px,1fr))}.phead .stat{margin:0}
+.panels form.f{max-width:none;padding:0;background:none;border:0}.hint{font-size:.82rem;color:var(--mut);font-weight:500}
+.code{font:800 clamp(1.3rem,5vw,1.9rem) ui-monospace,Consolas,monospace;letter-spacing:.14em;text-align:center;padding:1.1rem;margin:1rem 0;border-radius:14px;border:1px dashed #c6ff3d88;background:#c6ff3d0d;color:var(--lime);user-select:all;overflow-wrap:anywhere}
+.copyrow{display:flex;gap:.5rem}.copyrow input{flex:1}.acts{display:flex;gap:.4rem;flex-wrap:wrap}.acts form{margin:0}
+.formlinks{display:flex;justify-content:space-between;flex-wrap:wrap;gap:.5rem;margin:0;font-size:.9rem}
+@media(max-width:600px){.mlabel,.pname,.hide-xs{display:none}.dd summary{padding:.5rem .7rem}.dd.prof summary{padding:.25rem .5rem .25rem .25rem}
+  .dd-panel{position:fixed;left:.75rem;right:.75rem;top:4.2rem;min-width:0}}
+@media print{.hdr-r,.hsearch{display:none!important}}
+textarea{font:inherit;padding:.6rem .75rem;border:1px solid #ffffff2e;border-radius:11px;background:#0a1020;color:var(--ink);resize:vertical;min-height:5rem}
+textarea:focus{outline:2px solid var(--lime);outline-offset:2px}
+img.av{object-fit:cover;display:inline-block;background:#0a1020}.av.md{width:3.2rem;height:3.2rem;font-size:1.1rem}
+.hsearch{flex:1 1 260px;max-width:430px;display:flex;align-items:center;gap:.4rem;padding:0 .8rem;border-radius:12px;border:1px solid var(--line);background:#ffffff0a;transition:border-color .2s,background .2s}
+.hsearch:focus-within{border-color:var(--lime);background:#ffffff12}.hsearch input{flex:1;border:0;background:none;padding:.5rem 0;min-width:0}.hsearch input:focus{outline:0;box-shadow:none}
+.iconbtn{display:inline-grid;place-items:center;width:2.4rem;height:2.4rem;border-radius:12px;border:1px solid var(--line);background:#ffffff0c;text-decoration:none}.show-sm{display:none}
+.dd-panel .new{margin-left:auto;font-size:.7rem;font-weight:800;color:#0a1200;background:var(--lime);padding:.05rem .45rem;border-radius:99px}
+.bio{white-space:pre-line;margin:.5rem 0 0;color:#c4cfe8;max-width:560px}
+.photo-row{display:flex;align-items:center;gap:1rem;margin-bottom:.9rem}.photo-row .hint{margin:.4rem 0 0}
+.filebtn{position:relative;overflow:hidden}.filebtn input{position:absolute;inset:0;opacity:0;cursor:pointer}
+.vowner{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center}.vowner a{display:inline-flex;align-items:center;gap:.5rem;color:#fff;font-weight:700;text-decoration:none;background:#0004;padding:.25rem .8rem .25rem .25rem;border-radius:99px}
+.vowner a:hover{background:#0007}.vowner .av{width:1.7rem;height:1.7rem;font-size:.7rem}
+[hidden]{display:none!important}button:disabled{opacity:.45;cursor:not-allowed;transform:none!important;filter:none!important}
+h2[id]{scroll-margin-top:5rem}
+.vb .badge{position:absolute;left:.6rem;top:.6rem;z-index:1;font-size:.75rem;font-weight:800;line-height:1;font-style:normal;padding:.35rem .6rem;border-radius:99px;background:#060a13cc;color:#fff;letter-spacing:0}
+.geo{display:flex;flex-wrap:wrap;gap:1rem 2rem;align-items:center;justify-content:space-between;padding:1.4rem;background:radial-gradient(circle at 100% 0,#22d3ee33,transparent 55%),linear-gradient(160deg,#ffffff12,#ffffff06)}.geo h3{margin-bottom:.3rem}.geo p{margin:.2rem 0}
+.bigsearch{display:flex;gap:.6rem;margin:1rem 0}.bigsearch input{flex:1;font-size:1.1rem;padding:.8rem 1rem}
+.tabs a small{opacity:.7;margin-left:.2rem}
+.list{display:grid;gap:.5rem}.lrow{display:flex;align-items:center;gap:.9rem;padding:.7rem .9rem;border-radius:14px;background:#ffffff0a;border:1px solid var(--line);color:inherit;text-decoration:none;transition:border-color .2s,transform .2s}
+a.lrow:hover{border-color:var(--lime);transform:translateX(3px)}.lrow>span:nth-child(2){flex:1}.lic{display:inline-grid;place-items:center;width:2.6rem;height:2.6rem;border-radius:12px;font-size:1.3rem;flex:none}
+.pcard{display:flex;gap:.9rem;align-items:flex-start}.pcard h3{margin:0 0 .3rem}.pcard p{margin:.4rem 0 0;font-size:.9rem}.pcard .chip{min-width:0}
+@media(max-width:760px){.hsearch{display:none}.show-sm{display:inline-grid}}
+@media(max-width:600px){.bigsearch{flex-direction:column}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
 T = {}
 T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a13">
 <title>{% block t %}PlayCourt{% endblock %} | PlayCourt</title><style>""" + CSS + """</style></head><body>
 <a class="skip" href="#main">Skip to content</a>
-<header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a><nav>
-<a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}">Venues</a><a href="{{ url_for('ligas') }}">Ligas</a>{% if HAS3D %}<a href="{{ url_for('showcase') }}">3D Tour</a>{% endif %}
-{% if user %}<a href="{{ url_for('dash') }}">{{ 'Admin' if user.role=='admin' else 'Dashboard' }}</a><span class="who">{{ user.name }}</span>
-<form method="post" action="{{ url_for('logout') }}" style="display:inline">{{ csrf() }}<button>Log out</button></form>
-{% else %}<a href="{{ url_for('login') }}">Log in</a><a class="btn" href="{{ url_for('register') }}">Sign up</a>{% endif %}</nav></header>
+{% set ep = request.endpoint %}
+<header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a>
+<form class="hsearch" method="get" action="{{ url_for('search') }}" role="search"><span aria-hidden="true">&#128269;</span>
+  <input type="search" name="q" maxlength="60" value="{{ request.args.get('q', '') if ep == 'search' else '' }}" placeholder="Search venues, courts, owners, players" aria-label="Search PlayCourt"></form>
+<div class="hdr-r">
+  <a class="iconbtn show-sm" href="{{ url_for('search') }}" aria-label="Search">&#128269;</a>
+  {% if not user %}<a class="btn sm hide-xs" href="{{ url_for('register') }}">Sign up</a>{% endif %}
+  <details class="dd">
+    <summary aria-label="Menu"><span class="burger" aria-hidden="true"><i></i><i></i><i></i></span><span class="mlabel">Menu</span></summary>
+    <div class="dd-panel">
+      <a class="{{ 'on' if ep in ('play','play_sport') }}" href="{{ url_for('play') }}"><span>&#128197;</span> Book a court</a>
+      <a class="{{ 'on' if ep == 'discover' }}" href="{{ url_for('discover') }}"><span>&#129517;</span> Discoveries <small class="new">near you</small></a>
+      <a class="{{ 'on' if ep == 'search' }}" href="{{ url_for('search') }}"><span>&#128269;</span> Search</a>
+      <a class="{{ 'on' if ep in ('home','venue') }}" href="{{ url_for('home') }}#venues"><span>&#127967;</span> Venues</a>
+      <a class="{{ 'on' if ep == 'ligas' }}" href="{{ url_for('ligas') }}"><span>&#127942;</span> Ligas</a>
+      {% if HAS3D %}<a class="{{ 'on' if ep == 'showcase' }}" href="{{ url_for('showcase') }}"><span>&#127955;</span> 3D court tour</a>{% endif %}
+      {% if user %}<hr><a class="{{ 'on' if ep == 'dash' }}" href="{{ url_for('dash') }}"><span>&#128202;</span> {{ 'Admin dashboard' if user.role=='admin' else 'Dashboard' }}</a>
+      {% else %}<hr><a class="{{ 'on' if ep == 'login' }}" href="{{ url_for('login') }}"><span>&#128273;</span> Log in</a>
+      <a class="{{ 'on' if ep == 'register' }}" href="{{ url_for('register') }}"><span>&#10024;</span> Sign up</a>{% endif %}
+    </div>
+  </details>
+  {% if user %}<details class="dd prof">
+    <summary aria-label="Profile menu">{{ av(user) }}<span class="pname">{{ user.name.split()[0] }}</span><span class="caret" aria-hidden="true">&#9662;</span></summary>
+    <div class="dd-panel">
+      <div class="pmeta"><b>{{ user.name }}</b><small>{{ user.email }}</small><span><span class="chip role-{{ user.role }}">{{ user.role|capitalize }}</span></span></div><hr>
+      <a class="{{ 'on' if ep == 'profile' }}" href="{{ url_for('profile') }}"><span>&#9999;&#65039;</span> Edit profile</a>
+      <a class="{{ 'on' if ep == 'person' }}" href="{{ url_for('person', id=user.id) }}"><span>&#128100;</span> View my public profile</a>
+      <a href="{{ url_for('profile') }}#password"><span>&#128274;</span> Change password</a>
+      <a class="{{ 'on' if ep == 'dash' }}" href="{{ url_for('dash') }}"><span>&#128202;</span> Dashboard</a><hr>
+      <form method="post" action="{{ url_for('logout') }}">{{ csrf() }}<button class="danger"><span>&#128682;</span> Log out</button></form>
+    </div>
+  </details>{% endif %}
+</div></header>
 <main id="main">{% for c,m in get_flashed_messages(with_categories=true) %}<p class="fl {{ c }}" role="status">{{ m }}</p>{% endfor %}{% block c %}{% endblock %}</main>
 <footer><nav class="fnav"><a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}#venues">Venues</a>
 <a href="{{ url_for('ligas') }}">Ligas</a>{% if not user %}<a href="{{ url_for('register') }}">List your venue</a>{% endif %}</nav>
@@ -638,6 +957,33 @@ T["base.html"] = """<!doctype html><html lang="en"><head><meta charset="utf-8"><
 document.querySelectorAll('.pw .pwb').forEach(function(b){b.addEventListener('click',function(){
 var i=b.parentNode.querySelector('input'),s=i.type==='password';i.type=s?'text':'password';
 b.textContent=s?'Hide':'Show';b.setAttribute('aria-pressed',s)})});
+var dds=document.querySelectorAll('details.dd');
+dds.forEach(function(d){d.addEventListener('toggle',function(){if(d.open)dds.forEach(function(o){if(o!==d)o.open=false})})});
+document.addEventListener('click',function(e){dds.forEach(function(d){if(d.open&&!d.contains(e.target))d.open=false})});
+document.addEventListener('keydown',function(e){if(e.key==='Escape')dds.forEach(function(d){if(d.open){d.open=false;d.querySelector('summary').focus()}})});
+document.querySelectorAll('[data-copy]').forEach(function(b){b.addEventListener('click',function(){
+var t=b.getAttribute('data-copy'),done=function(){b.textContent='Copied!';setTimeout(function(){b.textContent='Copy'},1800)};
+if(navigator.clipboard)navigator.clipboard.writeText(t).then(done);})});
+var pf=document.getElementById('photo-file');
+if(pf)pf.addEventListener('change',function(){var f=pf.files[0],msg=document.getElementById('photo-msg');if(!f)return;
+if(!window.createImageBitmap){msg.textContent='Your browser cannot resize photos. Try another browser.';return}
+createImageBitmap(f).then(function(img){var s=Math.min(img.width,img.height),c=document.getElementById('photo-canvas'),x=c.getContext('2d');
+c.width=c.height=256;x.drawImage(img,(img.width-s)/2,(img.height-s)/2,s,s,0,0,256,256);
+var q=.88,d;do{d=c.toDataURL('image/jpeg',q);q-=.12}while(d.length>58000&&q>.3);
+document.getElementById('photo-data').value=d.split(',')[1];c.hidden=false;document.getElementById('photo-cur').hidden=true;
+document.getElementById('photo-save').disabled=false;msg.textContent='Looks good? Press Save picture.'})
+.catch(function(){msg.textContent='We could not read that file. Choose a JPG or PNG photo.'})});
+document.querySelectorAll('[data-geo]').forEach(function(b){b.addEventListener('click',function(){
+var out=document.getElementById('geo-msg'),fill=b.getAttribute('data-geo')==='fill';
+if(!navigator.geolocation){out.textContent='Your browser cannot share its location.';return}
+b.disabled=true;out.textContent='Finding your location...';
+navigator.geolocation.getCurrentPosition(function(p){var c=p.coords;
+if(fill){document.getElementById('lat').value=c.latitude.toFixed(6);document.getElementById('lng').value=c.longitude.toFixed(6);
+out.textContent='Filled in. Press Save location.';b.disabled=false;return}
+var u=new URL(location.href);u.searchParams.set('lat',c.latitude.toFixed(3));u.searchParams.set('lng',c.longitude.toFixed(3));
+location.href=u.pathname+u.search+'#near'},
+function(e){b.disabled=false;out.textContent=e.code===1?'Location access was blocked. Allow it in your browser settings, or search by barangay instead.':'We could not find your location. Try again, or search by barangay instead.'},
+{enableHighAccuracy:true,timeout:12000,maximumAge:60000})})});
 </script></body></html>"""
 T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
 <div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div><p class="eyebrow">Error {{ code }}</p>
@@ -731,6 +1077,7 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
     <form class="f" method="post">{{ csrf() }}
       <label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@email.com"></label>
       <label>Password<span class="pw"><input type="password" name="password" required autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <p class="formlinks"><span></span><a href="{{ url_for('forgot') }}">Forgot password?</a></p>
       <button class="go">Log in</button>
     </form>
     <p class="mut">No account? <a href="{{ url_for('register') }}">Sign up</a></p>
@@ -738,7 +1085,9 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
   {% include "auth_side.html" %}
 </div>{% endblock %}"""
 T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblock %}{% block c %}
-<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p></div>
+<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p>
+{% if owner and owner.active %}<p class="vowner"><a href="{{ url_for('person', id=owner.id) }}">{{ av(owner) }} Managed by {{ owner.name }}</a>
+{% if v.lat is not none %}<a href="https://www.google.com/maps/dir/?api=1&amp;destination={{ v.lat }},{{ v.lng }}" target="_blank" rel="noopener">&#129517; Directions</a>{% endif %}</p>{% endif %}</div>
 <form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
 <label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
 {% if next %}<a class="btn ghost sm" href="?day={{ next }}">Next day &rarr;</a>{% endif %}</form>
@@ -764,6 +1113,16 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 <form class="inl" method="post" action="{{ url_for('add_court') }}">{{ csrf() }}<input type="hidden" name="venue_id" value="{{ v.id }}">
 <label>Name<input name="name" required maxlength="40" placeholder="Court 1"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label>
 <label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" placeholder="500"></label><button class="go">Add court</button></form>
+</div>
+<div class="box panel"><h3>&#128205; Venue location</h3>
+<p class="mut">{{ 'Saved. Players near this spot will see your venue under Discoveries &rarr; Near you.'|safe if v.lat is not none
+  else 'Not set yet. Add it so nearby players find your venue in Discoveries. Easiest: stand at the venue and press the button.' }}</p>
+<form class="inl" method="post" action="{{ url_for('venue_location', id=v.id) }}">{{ csrf() }}
+<label>Latitude<input id="lat" name="lat" inputmode="decimal" value="{{ v.lat if v.lat is not none else '' }}" placeholder="7.4478"></label>
+<label>Longitude<input id="lng" name="lng" inputmode="decimal" value="{{ v.lng if v.lng is not none else '' }}" placeholder="125.8078"></label>
+<button type="button" class="btn ghost" data-geo="fill">&#128205; Use my current location</button><button class="go">Save location</button></form>
+<p id="geo-msg" class="hint" role="status">Tip: in Google Maps, long-press your venue and copy the two numbers shown.</p>
+{% if v.lat is not none %}<form method="post" action="{{ url_for('venue_location', id=v.id) }}">{{ csrf() }}<input type="hidden" name="clear" value="1"><button class="btn warn sm">Remove location</button></form>{% endif %}
 </div>{% endif %}{% endblock %}"""
 T["ligas.html"] = """{% extends "base.html" %}{% block t %}Ligas{% endblock %}{% block c %}
 <div class="vhead sp-Futsal">
@@ -890,9 +1249,14 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <div class="stats"><div class="box stat"><small>Paid transactions</small><b>{{ tot.n }}</b></div><div class="box stat"><small>Gross deposits</small><b>{{ tot.gross|peso }}</b></div><div class="box stat"><small>Platform fees ({{ FEE }}%)</small><b>{{ tot.fee|peso }}</b></div>
 <div class="box stat"><small>Owner payouts due</small><b>{{ tot.due|peso }}</b></div><div class="box stat"><small>Payouts released</small><b>{{ tot.sent|peso }}</b></div></div>
 <h2>Income per venue</h2>{{ report() }}{{ incm(inc) }}<h2>Platform income per month</h2>{{ monm(mon) }}<h2>Payouts</h2>{{ bk(bks, 'Owner') }}
-<h2>User accounts</h2><div class="scroll"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr>{% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td><span class="chip role-{{ u.role }}">{{ u.role|capitalize }}</span></td>
+<h2 id="users">User accounts</h2>
+{% if resetlink %}<div class="box tip"><h3>&#128273; Reset link for {{ resetlink.name }}</h3>
+  <p class="mut">Send this to {{ resetlink.email }}. It works once and expires in 60 minutes. Only share it with the account owner.</p>
+  <div class="copyrow"><input readonly value="{{ resetlink.url }}" aria-label="Reset link"><button type="button" class="go sm" data-copy="{{ resetlink.url }}">Copy</button></div></div>{% endif %}
+<div class="scroll"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr>{% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td><span class="chip role-{{ u.role }}">{{ u.role|capitalize }}</span></td>
 <td><span class="chip {{ 'paid' if u.active else 'closed' }}">{{ 'Active' if u.active else 'Disabled' }}</span></td>
-<td>{% if u.role!='admin' %}<form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}"""
+<td>{% if u.role!='admin' %}<div class="acts"><form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>
+<form method="post" action="{{ url_for('admin_reset', id=u.id) }}">{{ csrf() }}<button class="btn ghost sm" title="Create a one-time password reset link">Reset link</button></form></div>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}"""
 T["play.html"] = """{% extends "base.html" %}{% block t %}Book a court{% endblock %}{% block c %}
 {% with step=1 %}{% include "steps.html" %}{% endwith %}
 <h1>&#127942; What do you want to play?</h1><p class="mut">Step 1 of 3 &middot; choose a type of court. Next you will pick a day and a time.</p>
@@ -926,11 +1290,182 @@ T["showcase.html"] = """{% extends "base.html" %}{% block t %}3D court tour{% en
 <div class="cta"><a class="btn big" href="{{ url_for('play_sport', sport='Pickleball') }}">Book a pickleball court</a><a class="btn ghost big" href="{{ url_for('home') }}">Back to venues</a></div>
 <script type="module" nonce="{{ nonce }}" src="https://ajax.googleapis.com/ajax/libs/model-viewer/3.5.0/model-viewer.min.js"></script>
 {% else %}<p class="box mut">The 3D model is not installed. Put <b>tickleballs.glb</b> in <b>static/models/</b> and redeploy.</p>{% endif %}{% endblock %}"""
+T["pwfields.html"] = """<label>New password<span class="pw"><input type="password" name="password" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="At least 8 characters"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+<label>Confirm new password<span class="pw"><input type="password" name="confirm" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="Type it again"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>"""
+T["forgot.html"] = """{% extends "base.html" %}{% block t %}Forgot password{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Forgot your password?</h1>
+    <p class="mut">Enter your email and the recovery code you saved when you signed up, then choose a new password.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <label>Recovery code<input name="code" required maxlength="30" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" style="text-transform:uppercase;letter-spacing:.1em"></label>
+      {% include "pwfields.html" %}
+      <button class="go">Reset password</button>
+    </form>
+    <div class="box tip"><b>Lost your recovery code too?</b> Ask the PlayCourt admin to send you a one-time reset link.
+      After you log in, you can make a new code from <b>My profile</b>.</div>
+    <p class="mut"><a href="{{ url_for('login') }}">&larr; Back to log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}"""
+T["reset.html"] = """{% extends "base.html" %}{% block t %}Reset password{% endblock %}{% block c %}
+<div class="auth"><div class="auth-main">
+{% if r %}
+  <h1>Choose a new password</h1>
+  <p class="mut">Resetting the password for <b>{{ r.email }}</b>. This link works only once.</p>
+  <form class="f" method="post">{{ csrf() }}{% include "pwfields.html" %}<button class="go">Save new password</button></form>
+{% else %}
+  <h1>Link expired</h1>
+  <p class="mut">This reset link was already used or has expired. Ask the PlayCourt admin for a new one,
+    or use your <a href="{{ url_for('forgot') }}">recovery code</a>.</p>
+{% endif %}
+</div>{% include "auth_side.html" %}</div>{% endblock %}"""
+T["recovery.html"] = """{% extends "base.html" %}{% block t %}Your recovery code{% endblock %}{% block c %}
+<section class="done-pg">
+  <p class="tick" aria-hidden="true">&#128273;</p>
+  <h1>Save your recovery code</h1>
+  <p class="mut">If you ever forget your password, this code lets you reset it. <b>It is shown only once.</b>
+    Write it down, screenshot it, or keep it in your notes.</p>
+  <div class="box receipt">
+    <p class="code">{{ code }}</p>
+    <p class="cta" style="margin:0;justify-content:center"><button type="button" class="btn sm" data-copy="{{ code }}">Copy</button></p>
+  </div>
+  <p class="mut">Using the code makes a new one, so each code only works once.</p>
+  <p class="cta">{% if user %}<a class="btn" href="{{ url_for('profile') }}">I saved it, back to my profile</a>
+  {% else %}<a class="btn" href="{{ url_for('login') }}">I saved it, log in</a>{% endif %}</p>
+</section>{% endblock %}"""
+T["profile.html"] = """{% extends "base.html" %}{% block t %}My profile{% endblock %}{% block c %}
+<div class="box phead">
+  {{ av(user, 'lg') }}
+  <div><p class="eyebrow"><i></i> {{ user.role|capitalize }}</p><h1>{{ user.name }}</h1><p class="mut" style="margin:0">{{ user.email }}{% if user.phone %} &middot; {{ user.phone }}{% endif %}</p>
+    {% if user.bio %}<p class="bio">{{ user.bio }}</p>{% endif %}
+    <p style="margin:.5rem 0 0"><a href="{{ url_for('person', id=user.id) }}">See how others see your profile &rarr;</a></p></div>
+  <div class="stats">{% for label, n in stats %}<div class="box stat"><small>{{ label }}</small><b>{{ n }}</b></div>{% endfor %}</div>
+</div>
+{% if not user.recovery %}<p class="fl warnfl">&#9888;&#65039; You don't have a recovery code yet. Create one below so you can reset your password if you forget it.</p>{% endif %}
+<div class="panels">
+  <div class="box panel"><h3>&#128444;&#65039; Profile picture</h3>
+    <div class="photo-row"><span id="photo-cur">{{ av(user, 'lg') }}</span><canvas id="photo-canvas" class="av lg" width="256" height="256" hidden></canvas>
+      <div><label class="btn ghost sm filebtn">Choose a photo<input type="file" id="photo-file" accept="image/*"></label>
+        <p id="photo-msg" class="hint" role="status">Square photos look best. We crop and shrink it for you.</p></div></div>
+    <div class="acts"><form method="post">{{ csrf() }}<input type="hidden" name="do" value="photo"><input type="hidden" name="photo" id="photo-data">
+      <button class="go sm" id="photo-save" disabled>Save picture</button></form>
+      {% if user.photo_v %}<form method="post">{{ csrf() }}<input type="hidden" name="do" value="photo_remove"><button class="btn warn sm">Remove picture</button></form>{% endif %}</div>
+  </div>
+  <div class="box panel"><h3>&#128100; Profile details</h3>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="details">
+      <label>Full name<input name="name" required maxlength="60" autocomplete="name" value="{{ user.name }}"></label>
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" value="{{ user.email }}"></label>
+      <label>About you <span class="hint">(up to 300 characters, shown on your public profile)</span>
+        <textarea name="bio" maxlength="300" rows="4" placeholder="e.g. Weekend baller and captain of Team Apokon. Always up for a scrimmage!">{{ user.bio or '' }}</textarea></label>
+      <label>Mobile number <span class="hint">(optional and private, never shown publicly)</span><input type="tel" name="phone" maxlength="20" autocomplete="tel" value="{{ user.phone or '' }}" placeholder="0917 123 4567"></label>
+      <label>Current password <span class="hint">(only needed if you change your email)</span><span class="pw"><input type="password" name="current" maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <button class="go">Save changes</button>
+    </form></div>
+  <div class="box panel" id="password"><h3>&#128274; Change password</h3>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="password">
+      <label>Current password<span class="pw"><input type="password" name="current" required maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      {% include "pwfields.html" %}
+      <p class="hint" style="margin:0">Other devices will be logged out.</p>
+      <button class="go">Change password</button>
+    </form></div>
+  <div class="box panel"><h3>&#128273; Recovery code</h3>
+    <p class="mut">{{ 'You have a recovery code. Make a new one if you lost it or think someone saw it. The old code will stop working.' if user.recovery
+      else 'A recovery code lets you reset your password from the login page without the admin.' }}</p>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="recovery">
+      <label>Current password<span class="pw"><input type="password" name="current" required maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <button class="go">{{ 'Make a new recovery code' if user.recovery else 'Create recovery code' }}</button>
+    </form></div>
+</div>{% endblock %}"""
+T["vc.html"] = """{% macro vcard(v, badge='') %}<a class="card" href="{{ url_for('venue', id=v.id) }}">
+<div class="vb sp-{{ (v.sports or 'Basketball').split(',')[0] }}">{% for s in (v.sports or '').split(',') if s %}<span>{{ ICON[s] }}</span>{% endfor %}{% if badge %}<em class="badge">{{ badge }}</em>{% endif %}</div>
+<h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p>
+{% if v.sports %}<p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p>
+{% else %}<p class="mut">No courts listed yet</p>{% endif %}</a>{% endmacro %}
+{% macro pcard(u) %}<a class="card pcard" href="{{ url_for('person', id=u.id) }}">{{ av(u, 'md') }}<div><h3>{{ u.name }}</h3>
+<span class="chip role-{{ u.role }}">{{ 'Venue owner' if u.role == 'owner' else 'Team captain' if u.role == 'captain' else u.role|capitalize }}</span>
+{% if u.role == 'owner' %}<small> &middot; {{ u.nv }} venue{{ '' if u.nv == 1 else 's' }}</small>{% endif %}
+{% if u.bio %}<p class="mut">{{ u.bio|truncate(90) }}</p>{% endif %}</div></a>{% endmacro %}"""
+T["discover.html"] = """{% extends "base.html" %}{% from "vc.html" import vcard with context %}{% block t %}Discoveries{% endblock %}{% block c %}
+<div class="vhead sp-Badminton"><span class="big">&#129517;</span><h1>Discoveries</h1><p>Courts near you, what's popular this month, and the newest venues in town.</p></div>
+<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('discover', r=rad, **keep) }}">&#10024; All sports</a>
+{% for s in SPORTS %}<a class="{{ 'on' if s == sport }}" href="{{ url_for('discover', sport=s, r=rad, **keep) }}">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
+
+<h2 id="near">&#128205; Near you</h2>
+{% if near is none %}
+<div class="box geo"><div><h3>Find {{ sport|lower if sport else '' }} courts close to you</h3>
+  <p class="mut">Allow location and we'll sort venues by distance. Your location is only used for this search and is never saved.</p>
+  <p id="geo-msg" class="hint" role="status"></p></div>
+  <button type="button" class="btn big" data-geo="go">&#128205; Use my location</button></div>
+<p class="mut">Rather not share it? <a href="{{ url_for('search') }}">Search by barangay or venue name</a>.</p>
+{% else %}
+<div class="row"><span class="mut">Within</span>{% for k in (5, 10, 25, 50) %}<a class="chip {{ 'open' if k == rad else 'booked' }}" href="{{ url_for('discover', sport=sport, r=k, **keep) }}#near">{{ k }} km</a>{% endfor %}
+  <button type="button" class="btn ghost sm" data-geo="go">&#8635; Update my location</button></div><p id="geo-msg" class="hint" role="status"></p>
+{% if far %}<p class="box tip">No venues within {{ rad }} km. Here are the closest ones instead.</p>{% endif %}
+<div class="cards">{% for v in near %}{{ vcard(v, ('%.1f km away' % v.km) if v.km >= 1 else ('%d m away' % (v.km * 1000))) }}
+{% else %}<p class="mut">No venues have added their location yet. Check back soon!</p>{% endfor %}</div>
+{% endif %}
+
+<h2>&#128293; Popular this month</h2>
+<div class="cards">{% for v in popular %}{{ vcard(v, '#%d · %d booking%s' % (loop.index, v.nbk, '' if v.nbk == 1 else 's')) }}
+{% else %}<p class="mut">No bookings in the last 30 days yet. <a href="{{ url_for('play') }}">Be the first to book!</a></p>{% endfor %}</div>
+
+{% if seen %}<h2>&#128338; Recently viewed</h2><div class="cards">{% for v in seen %}{{ vcard(v) }}{% endfor %}</div>{% endif %}
+
+<h2>&#10024; New on PlayCourt</h2>
+<div class="cards">{% for v in newest %}{{ vcard(v, 'New' if loop.index <= 3 else '') }}{% else %}<p class="mut">No venues listed yet.</p>{% endfor %}</div>
+{% endblock %}"""
+T["search.html"] = """{% extends "base.html" %}{% from "vc.html" import vcard, pcard with context %}{% block t %}{{ ('Search: ' ~ s) if s else 'Search' }}{% endblock %}{% block c %}
+<h1>&#128269; Search</h1>
+<form class="bigsearch" method="get" role="search"><input type="search" name="q" value="{{ s }}" maxlength="60" placeholder="Venue, barangay, court, sport, owner or player" aria-label="Search" autofocus><button class="go">Search</button></form>
+{% if res is none %}
+  {% if s %}<p class="fl err">Type at least 2 letters.</p>{% endif %}
+  <p class="mut">Try:</p><div class="tabs">{% for t in ['Basketball', 'Apokon', 'Pickleball', 'Court A', 'Liga'] %}<a href="{{ url_for('search', q=t) }}">{{ t }}</a>{% endfor %}</div>
+  <p class="mut">Looking for courts close to you? <a href="{{ url_for('discover') }}">Open Discoveries &rarr;</a></p>
+{% elif not total %}
+  <div class="box empty"><b>No results for "{{ s }}".</b><br>Check the spelling, try a barangay name, or <a href="{{ url_for('discover') }}">browse Discoveries</a>.</div>
+{% else %}
+  {% set secs = [('venues', '&#127967; Venues'), ('courts', '&#127936; Courts'), ('owners', '&#128273; Venue owners'), ('players', '&#127939; Players'), ('ligas', '&#127942; Ligas')] %}
+  <p class="mut">{{ total }} result{{ '' if total == 1 else 's' }} for "<b>{{ s }}</b>"</p>
+  <div class="tabs">{% for k, label in secs if res[k] %}<a href="#r-{{ k }}">{{ label|safe }} <small>{{ res[k]|length }}</small></a>{% endfor %}</div>
+  {% if res.venues %}<h2 id="r-venues">&#127967; Venues</h2><div class="cards">{% for v in res.venues %}{{ vcard(v) }}{% endfor %}</div>{% endif %}
+  {% if res.courts %}<h2 id="r-courts">&#127936; Courts</h2><div class="list">{% for c in res.courts %}
+    <a class="lrow" href="{{ url_for('venue', id=c.venue_id) }}"><span class="lic sp-{{ c.sport }}">{{ ICON[c.sport] }}</span>
+    <span><b>{{ c.name }}</b> &middot; {{ c.sport }}<br><small>{{ c.vname }} &middot; {{ c.address }}</small></span><b class="price">{{ c.rate|peso }}/hr</b></a>{% endfor %}</div>{% endif %}
+  {% if res.owners %}<h2 id="r-owners">&#128273; Venue owners</h2><div class="cards">{% for u in res.owners %}{{ pcard(u) }}{% endfor %}</div>{% endif %}
+  {% if res.players %}<h2 id="r-players">&#127939; Players</h2><div class="cards">{% for u in res.players %}{{ pcard(u) }}{% endfor %}</div>{% endif %}
+  {% if res.ligas %}<h2 id="r-ligas">&#127942; Ligas</h2><div class="list">{% for l in res.ligas %}
+    <a class="lrow" href="{{ url_for('ligas') }}"><span class="lic sp-{{ l.sport }}">{{ ICON[l.sport] }}</span>
+    <span><b>{{ l.name }}</b><br><small>{{ l.sport }} &middot; {{ l.vname }} &middot; starts {{ l.starts }}</small></span><b class="price">{{ l.fee|peso }}</b></a>{% endfor %}</div>{% endif %}
+{% endif %}{% endblock %}"""
+T["person.html"] = """{% extends "base.html" %}{% from "vc.html" import vcard with context %}{% block t %}{{ p.name }}{% endblock %}{% block c %}
+<div class="box phead">
+  {{ av(p, 'lg') }}
+  <div style="flex:1 1 260px"><p class="eyebrow"><i></i> {{ 'Venue owner' if p.role == 'owner' else 'Team captain' if p.role == 'captain' else 'Administrator' }}</p>
+    <h1>{{ p.name }}</h1>
+    {% if is_admin %}<p class="mut" style="margin:0">{{ p.email }}{% if p.phone %} &middot; {{ p.phone }}{% endif %}{% if not p.active %} &middot; <span class="chip closed">Disabled</span>{% endif %}</p>{% endif %}
+    <p class="bio">{{ p.bio or ('No description yet.' if not is_me else 'You have not written a description yet.') }}</p>
+    {% if is_me %}<p style="margin:.6rem 0 0"><a class="btn sm" href="{{ url_for('profile') }}">&#9999;&#65039; Edit profile</a></p>{% endif %}</div>
+  <div class="stats">{% if p.role == 'owner' %}<div class="box stat"><small>Venues</small><b>{{ venues|length }}</b></div>
+    {% else %}<div class="box stat"><small>Games booked</small><b>{{ games }}</b></div><div class="box stat"><small>Liga teams</small><b>{{ teams|length }}</b></div>{% endif %}</div>
+</div>
+{% if p.role == 'owner' %}<h2>&#127967; Venues by {{ p.name.split()[0] }}</h2>
+  <div class="cards">{% for v in venues %}{{ vcard(v) }}{% else %}<p class="mut">No venues with courts yet.</p>{% endfor %}</div>
+{% elif teams %}<h2>&#127942; Liga teams</h2><div class="list">{% for t in teams %}
+  <div class="lrow"><span class="lic sp-{{ t.sport }}">{{ ICON[t.sport] }}</span><span><b>{{ t.team }}</b><br><small>{{ t.lname }} &middot; {{ t.sport }} &middot; starts {{ t.starts }}</small></span></div>{% endfor %}</div>
+{% endif %}{% endblock %}"""
 app.jinja_loader = DictLoader(T)
 
 # ---------------------------------------------------------------- bootstrap
 def init(demo=False):
     c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL"); c.executescript(SCHEMA)
+    for tbl, cols in (("users", (("phone", "TEXT"), ("recovery", "TEXT"), ("ver", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("bio", "TEXT"), ("photo", "BLOB"), ("photo_v", "INTEGER NOT NULL DEFAULT 0"))),
+                      ("venues", (("lat", "REAL"), ("lng", "REAL")))):
+        have = {r[1] for r in c.execute("PRAGMA table_info(%s)" % tbl)}   # upgrade databases made before these columns existed
+        for col, ddl in cols:
+            if col not in have: c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, ddl))
     if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():
         pw = os.environ.get("PLAYCOURT_ADMIN_PASSWORD") or secrets.token_urlsafe(9)
         c.execute("INSERT INTO users(name,email,pw,role) VALUES('Administrator','admin@playcourt.ph',?,'admin')", (generate_password_hash(pw),))
@@ -939,7 +1474,8 @@ def init(demo=False):
         h = lambda p: generate_password_hash(p)
         c.execute("INSERT INTO users(name,email,pw,role) VALUES('Demo Owner','owner@demo.ph',?,'owner'),('Demo Captain','captain@demo.ph',?,'captain')", (h("demo1234"), h("demo1234")))
         oid = c.execute("SELECT id FROM users WHERE email='owner@demo.ph'").fetchone()[0]
-        vid = c.execute("INSERT INTO venues(owner_id,name,address,open_h,close_h) VALUES(?,?,?,?,?)", (oid, "Tagum Hoops Center", "Apokon Road, Tagum City", 8, 22)).lastrowid
+        vid = c.execute("INSERT INTO venues(owner_id,name,address,open_h,close_h,lat,lng) VALUES(?,?,?,?,?,?,?)",
+                        (oid, "Tagum Hoops Center", "Apokon Road, Tagum City", 8, 22, 7.4478, 125.8078)).lastrowid
         c.executemany("INSERT INTO courts(venue_id,name,sport,rate) VALUES(?,?,?,?)", [(vid, "Court A", "Basketball", 60000), (vid, "Court B", "Pickleball", 40000)])
         c.execute("INSERT INTO ligas(owner_id,venue_id,name,sport,starts,fee,max_teams) VALUES(?,?,?,?,?,?,?)",
                   (oid, vid, "Tagum Summer Liga", "Basketball", (today() + timedelta(days=21)).isoformat(), 150000, 8))
