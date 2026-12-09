@@ -5,7 +5,8 @@ Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD 
 Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
      PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
 """
-import base64, hashlib, os, re, secrets, sqlite3, sys
+import base64, hashlib, os, re, secrets, smtplib, sqlite3, ssl, sys
+from email.message import EmailMessage
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -57,6 +58,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_slot ON bookings(slot_id)
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, msg TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS signups(email TEXT PRIMARY KEY, name TEXT NOT NULL, pw TEXT NOT NULL, role TEXT NOT NULL,
+  code TEXT NOT NULL, expires TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, sent TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
 CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
 CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
@@ -264,6 +267,44 @@ for _c in (400, 403, 404, 405, 413, 500): app.register_error_handler(_c, _err)
 @app.errorhandler(sqlite3.OperationalError)
 def _busy(e): return render_template("err.html", code=503, name="Busy", msg=ERR[503]), 503
 
+# ---------------------------------------------------------------- email verification (sign-up code)
+VERIFY_MIN = 10      # minutes a sign-up code stays valid
+VERIFY_TRIES = 5     # wrong guesses allowed per code
+RESEND_SEC = 60      # seconds to wait before a new code can be sent
+SENT_CODES = {}      # only filled while TESTING, so unit tests can read the code
+def vhash(email, code): return hashlib.sha256((app.config["SECRET_KEY"] + email + str(code)).encode()).hexdigest()
+def new_vcode(): return "%06d" % secrets.randbelow(10 ** 6)
+def mask_email(e):
+    a, _, d = e.partition("@"); return a[:1] + "***@" + d
+def send_code(email, name, code):
+    """Email the 6-digit code. Needs SMTP_HOST (+ SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_PORT) in the environment.
+    Without SMTP_HOST the code is printed in the server console, which is only meant for local testing.
+    Returns "sent", "console" or None (sending failed)."""
+    if app.config.get("TESTING"): SENT_CODES[email] = code
+    host = os.environ.get("SMTP_HOST")
+    if not host:
+        if not app.config.get("TESTING"): print("\n  [PlayCourt] Email is not set up. Verification code for %s: %s\n" % (email, code), flush=True)
+        return "console"
+    msg = EmailMessage()
+    msg["Subject"] = "Your PlayCourt verification code: %s" % code
+    msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER") or "no-reply@playcourt.ph"
+    msg["To"] = email
+    msg.set_content("Hi %s,\n\nYour PlayCourt verification code is:\n\n    %s\n\nIt expires in %d minutes. "
+                    "If you did not try to sign up, you can ignore this email.\n\n- PlayCourt" % (name.split()[0], code, VERIFY_MIN))
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    try:
+        with (smtplib.SMTP_SSL(host, port, timeout=12, context=ssl.create_default_context()) if port == 465 else smtplib.SMTP(host, port, timeout=12)) as srv:
+            if port != 465: srv.starttls(context=ssl.create_default_context())
+            if os.environ.get("SMTP_USER"): srv.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
+            srv.send_message(msg)
+        return "sent"
+    except Exception as e:
+        print("[PlayCourt] Could not send email:", e, flush=True); return None
+def say_sent(how, email):
+    if how == "sent": flash("We sent a 6-digit code to %s." % mask_email(email), "ok")
+    elif how == "console": flash("Email is not set up on this server, so the code was printed in the server console (local testing).", "ok")
+    else: flash("We could not send the email. Check the address, then press Send a new code.", "err")
+
 # ---------------------------------------------------------------- public + auth
 @app.get("/")
 def home():
@@ -293,15 +334,57 @@ def register():
                pw_err(pw, confirm) or
                ("Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None))
         if not err:
-            try:
-                code = new_code()
-                ex("INSERT INTO users(name,email,pw,role,recovery) VALUES(?,?,?,?,?)", name, email, generate_password_hash(pw), role,
-                   generate_password_hash(norm_code(code)))
-                session["newcode"] = code
-                flash("Account created. Save your recovery code, then log in.", "ok"); return redirect(url_for("recovery_code"))
-            except sqlite3.IntegrityError: err = "That email is already registered."
+            ex("DELETE FROM signups WHERE expires<?", now())
+            old = one("SELECT sent FROM signups WHERE email=?", email)
+            if one("SELECT 1 FROM users WHERE email=?", email): err = "That email is already registered."
+            elif old and (local_now() - datetime.strptime(old["sent"], TS)).total_seconds() < RESEND_SEC:
+                err = "A code was just sent to that email. Please wait a minute before trying again."
+            else:
+                code = new_vcode()
+                ex("INSERT OR REPLACE INTO signups(email,name,pw,role,code,expires,tries,sent) VALUES(?,?,?,?,?,?,0,?)", email, name,
+                   generate_password_hash(pw), role, vhash(email, code), (local_now() + timedelta(minutes=VERIFY_MIN)).strftime(TS), now())
+                session["vemail"] = email
+                say_sent(send_code(email, name, code), email); return redirect(url_for("verify"))
         flash(err, "err")
     return render_template("register.html")
+
+@app.route("/verify", methods=["GET", "POST"])
+def verify():
+    """Step 2 of sign-up: the account is only created after the emailed code is typed correctly."""
+    email = session.get("vemail"); s = one("SELECT * FROM signups WHERE email=?", email) if email else None
+    if not s:
+        flash("Fill in the sign-up form first.", "err"); return redirect(url_for("register"))
+    if s["expires"] < now() or s["tries"] >= VERIFY_TRIES:
+        ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None)
+        flash("That code is no longer valid. Please sign up again.", "err"); return redirect(url_for("register"))
+    if request.method == "POST":
+        code = re.sub(r"\D", "", request.form.get("code", ""))[:6]
+        if len(code) == 6 and secrets.compare_digest(vhash(email, code), s["code"]):
+            rec = new_code()
+            try:
+                ex("INSERT INTO users(name,email,pw,role,recovery) VALUES(?,?,?,?,?)", s["name"], email, s["pw"], s["role"],
+                   generate_password_hash(norm_code(rec)))
+            except sqlite3.IntegrityError:
+                ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None)
+                flash("That email is already registered.", "err"); return redirect(url_for("login"))
+            ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None); session["newcode"] = rec
+            flash("Email verified and account created. Save your recovery code, then log in.", "ok"); return redirect(url_for("recovery_code"))
+        ex("UPDATE signups SET tries=tries+1 WHERE email=?", email)
+        flash("Wrong code. %d %s left." % (max(VERIFY_TRIES - s["tries"] - 1, 0), "try" if VERIFY_TRIES - s["tries"] - 1 == 1 else "tries"), "err")
+    return render_template("verify.html", email=mask_email(email), minutes=VERIFY_MIN)
+
+@app.post("/verify/resend")
+def verify_resend():
+    email = session.get("vemail"); s = one("SELECT * FROM signups WHERE email=?", email) if email else None
+    if not s: return redirect(url_for("register"))
+    wait = RESEND_SEC - (local_now() - datetime.strptime(s["sent"], TS)).total_seconds()
+    if wait > 0: flash("Please wait %d more seconds before asking for a new code." % (int(wait) + 1), "err")
+    else:
+        code = new_vcode()
+        ex("UPDATE signups SET code=?, expires=?, tries=0, sent=? WHERE email=?", vhash(email, code),
+           (local_now() + timedelta(minutes=VERIFY_MIN)).strftime(TS), now(), email)
+        say_sent(send_code(email, s["name"], code), email)
+    return redirect(url_for("verify"))
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -1101,6 +1184,22 @@ T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock
       <button class="go">Sign up</button>
     </form>
     <p class="mut">Already have an account? <a href="{{ url_for('login') }}">Log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}"""
+T["verify.html"] = """{% extends "base.html" %}{% block t %}Verify email{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Check your email</h1>
+    <p class="mut">Enter the 6-digit code we sent to <b>{{ email }}</b>. It expires in {{ minutes }} minutes.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <label>Verification code<input name="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" autofocus placeholder="000000" style="font-size:1.9rem;letter-spacing:.5em;text-align:center;font-weight:800"></label>
+      <button class="go">Verify and create account</button>
+    </form>
+    <form method="post" action="{{ url_for('verify_resend') }}" style="margin-top:1rem">{{ csrf() }}
+      <p class="mut">Did not get it? Check your spam folder, or <button class="btn ghost sm">Send a new code</button></p>
+    </form>
+    <p class="mut"><a href="{{ url_for('register') }}">Use a different email</a></p>
   </div>
   {% include "auth_side.html" %}
 </div>{% endblock %}"""

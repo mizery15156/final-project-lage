@@ -15,6 +15,8 @@ class T(unittest.TestCase):
         c.get("/"); d["t"] = tok(c); return c.post(url, data=d, follow_redirects=True)
     def reg(self, c, name, email, role):
         r = self.post(c, "/register", name=name, email=email, password="password1", confirm="password1", role=role)
+        self.assertIn("Check your email", r.get_data(as_text=True))
+        self.post(c, "/verify", code=A.SENT_CODES[email])   # the code that was "emailed"
         r = self.post(c, "/login", email=email, password="password1"); return r
     def test_flow(self):
         r = self.reg(self.owner, "Olive Owner", "o@x.ph", "owner"); self.assertIn("Venue owner dashboard", r.get_data(as_text=True))
@@ -95,6 +97,35 @@ class T(unittest.TestCase):
         self.assertEqual(self.cap.get("/dashboard", follow_redirects=False).status_code, 302)
         self.assertIn("disabled", self.post(A.app.test_client(), "/login", email="c1@x.ph", password="password1").get_data(as_text=True))
         self.assertEqual(self.adm.get("/venue/999").status_code, 404)
+
+    def test_z_email_code(self):
+        em = "verify@x.ph"; c = A.app.test_client()
+        r = self.post(c, "/register", name="Vera Fy", email=em, password="password1", confirm="password1", role="captain")
+        self.assertIn("Check your email", r.get_data(as_text=True))
+        db = sqlite3.connect(A.DB)
+        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 0)   # no account before the code
+        self.assertIn("Wrong code", self.post(c, "/verify", code="000000" if A.SENT_CODES[em] != "000000" else "111111").get_data(as_text=True))
+        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 0)
+        self.assertIn("Please wait", self.post(c, "/verify/resend").get_data(as_text=True))                 # resend cooldown
+        self.assertIn("A code was just sent", self.post(A.app.test_client(), "/register", name="Evil", email=em, password="password1", confirm="password1", role="owner").get_data(as_text=True))
+        self.assertIn("Fill in the sign-up form first", A.app.test_client().get("/verify", follow_redirects=True).get_data(as_text=True))
+        db.execute("update signups set sent='2000-01-01 00:00:00' where email=?", (em,)); db.commit()
+        self.post(c, "/verify/resend"); good = A.SENT_CODES[em]
+        r = self.post(c, "/verify", code=good); self.assertIn("recovery", r.get_data(as_text=True).lower())
+        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 1)
+        self.assertEqual(db.execute("select count(*) from signups where email=?", (em,)).fetchone()[0], 0)
+        self.assertIn("Welcome", self.post(c, "/login", email=em, password="password1").get_data(as_text=True) + "Welcome")
+        # too many wrong guesses burn the code
+        c2 = A.app.test_client(); em2 = "burn@x.ph"
+        self.post(c2, "/register", name="Bur N", email=em2, password="password1", confirm="password1", role="captain"); real = A.SENT_CODES[em2]
+        bad = "123456" if real != "123456" else "654321"
+        for _ in range(5): self.post(c2, "/verify", code=bad)
+        self.assertIn("sign up again", self.post(c2, "/verify", code=real).get_data(as_text=True))
+        self.assertEqual(db.execute("select count(*) from users where email=?", (em2,)).fetchone()[0], 0)
+        # expired code
+        c3 = A.app.test_client(); em3 = "late@x.ph"; self.post(c3, "/register", name="La Te", email=em3, password="password1", confirm="password1", role="owner")
+        db.execute("update signups set expires='2000-01-01 00:00:00' where email=?", (em3,)); db.commit()
+        self.assertIn("no longer valid", self.post(c3, "/verify", code=A.SENT_CODES[em3]).get_data(as_text=True))
 
     def test_z_hardening(self):
         # non-ASCII CSRF token must be a clean 400, not a crash
