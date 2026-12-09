@@ -788,7 +788,7 @@ body:before{background:var(--vi);top:-26vmax;left:-18vmax}body:after{background:
 @keyframes drift{to{transform:translate(9vmax,7vmax) scale(1.18)}}@keyframes rise{from{opacity:0;transform:translateY(22px)}}
 @keyframes shine{to{background-position:200% center}}@keyframes bounce{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-28px) rotate(20deg)}}
 @keyframes pulse{0%{box-shadow:0 0 0 0 #c6ff3daa}100%{box-shadow:0 0 0 20px #c6ff3d00}}@keyframes marq{to{transform:translateX(-50%)}}@keyframes blink{50%{opacity:.3}}
-@keyframes hop{50%{transform:translateY(-3px) rotate(25deg)}}
+@keyframes floaty{0%,100%{transform:translateY(0)}50%{transform:translateY(-22px)}}@keyframes hop{50%{transform:translateY(-3px) rotate(25deg)}}
 @keyframes squash{0%,100%{transform:scaleX(1);opacity:.5}50%{transform:scaleX(.55);opacity:.2}}
 a{color:var(--cy)}
 header{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;justify-content:space-between;padding:.75rem 1.2rem;background:#060a13b8;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
@@ -804,7 +804,7 @@ h1{font-size:2rem;letter-spacing:-1px;margin:.2rem 0 .6rem;line-height:1.1}h2{ma
 .hero p{color:#c4cfe8;font-size:1.12rem;max-width:520px}.eyebrow{display:inline-flex;align-items:center;gap:.5rem;padding:.3rem .85rem;border-radius:99px;background:#ffffff12;border:1px solid var(--line);font-size:.85rem;font-weight:700;color:#dfe8ff}
 .eyebrow i{width:.55rem;height:.55rem;border-radius:50%;background:var(--lime);animation:blink 1.3s infinite;box-shadow:0 0 10px var(--lime)}
 .cta{display:flex;flex-wrap:wrap;gap:.8rem;margin:1.4rem 0}.pills{display:flex;flex-wrap:wrap;gap:.5rem;list-style:none;padding:0;margin:0}.pills li{padding:.3rem .8rem;border-radius:99px;background:#ffffff10;border:1px solid var(--line);font-size:.88rem;font-weight:600}
-.orb{position:absolute;right:6%;top:50%;margin-top:-90px;width:180px;text-align:center;z-index:1}.orb span{display:block;font-size:8rem;line-height:1;animation:bounce 2.2s ease-in-out infinite;filter:drop-shadow(0 18px 30px #ff8a3d66)}.orb s{display:block;height:14px;margin:.6rem 20px 0;border-radius:50%;background:#000;filter:blur(6px);animation:squash 2.2s ease-in-out infinite}
+.orb{position:absolute;right:5%;top:50%;margin-top:-120px;width:250px;text-align:center;z-index:1}.orb span img{display:block;width:100%;height:auto}.orb span{display:block;font-size:8rem;line-height:1;animation:floaty 2.2s ease-in-out infinite;filter:drop-shadow(0 18px 30px #ff8a3d66)}.orb s{display:block;height:14px;margin:.6rem 20px 0;border-radius:50%;background:#000;filter:blur(6px);animation:squash 2.2s ease-in-out infinite}
 .marq{overflow:hidden;margin:1.2rem 0;border-block:1px solid var(--line);padding:.7rem 0;background:#ffffff08;mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent);-webkit-mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)}
 .marq div{display:flex;gap:2.5rem;width:max-content;animation:marq 28s linear infinite}.marq span{font-weight:900;letter-spacing:.14em;font-size:.95rem;color:#cfd9f3;white-space:nowrap}
 .btn,button.btn,.go{display:inline-block;background:linear-gradient(135deg,var(--lime),#7dff8a);color:#0a1200;font-weight:800;border:0;border-radius:12px;padding:.6rem 1.2rem;text-decoration:none;cursor:pointer;font:inherit;font-weight:800;box-shadow:0 8px 24px -8px #c6ff3d99;transition:transform .18s,box-shadow .18s,filter .18s}
@@ -887,7 +887,7 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
   body{background:#fff;color:#000}.box,.receipt{background:none;border-color:#999;color:#000}.mut,small,.sum dt{color:#444}.receipt .ref{color:#000}}
 .fnav{justify-content:center;margin-bottom:.6rem}.fnav a{color:#cdd8f0}footer p{margin:0}
 .fsm{font-size:.75rem;opacity:.7;margin-top:.3rem!important}
-.errpg{text-align:center;padding:2rem 0}.errpg .orb{position:static;margin:0 auto 1rem}.errpg .cta{justify-content:center}.errpg h1{font-size:2.6rem}
+.errpg{text-align:center;padding:2rem 0}.errpg .orb{position:static;margin:0 auto 1rem;width:200px}.errpg .cta{justify-content:center}.errpg h1{font-size:2.6rem}
 .terms{margin:0;font-size:.8rem;color:var(--mut)}.auth-note{position:relative;margin:1.2rem 0 0;font-size:.85rem;opacity:.85}
 .role b{font-size:.95rem}.role small{font-size:.78rem;font-weight:500}.role:hover span{transform:translateY(-2px)}
 .role input:checked+span{border-color:var(--lime);box-shadow:0 0 0 1px var(--lime),0 10px 26px -12px #c6ff3d99;background:#c6ff3d10}.role input:focus-visible+span{outline:2px solid var(--lime);outline-offset:2px}
@@ -1020,7 +1020,7 @@ function(e){b.disabled=false;out.textContent=e.code===1?'Location access was blo
 {enableHighAccuracy:true,timeout:12000,maximumAge:60000})})});
 </script></body></html>"""
 T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
-<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div><p class="eyebrow">Error {{ code }}</p>
+<div class="orb" aria-hidden="true"><span><img src="{{ url_for('static', filename='ball.png') }}" alt=""></span><s></s></div><p class="eyebrow">Error {{ code }}</p>
 <h1>{{ 'Out of bounds!' if code==404 else name }}</h1><p class="mut">{{ msg }}</p>
 <p class="cta"><a class="btn" href="{{ url_for('home') }}">Back home</a><a class="btn ghost" href="{{ url_for('play') }}">Book a court</a></p>
 {% if code==403 and not user %}<p class="mut"><a href="{{ url_for('login') }}">Log in</a> to continue.</p>{% endif %}</section>{% endblock %}"""
@@ -1030,7 +1030,7 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
 <p>Reserve basketball, badminton, futsal and pickleball courts in seconds and register your team in local ligas. Live calendars, instant slot lock, zero double bookings.</p>
 <div class="cta"><a class="btn big pulse" href="{{ url_for('play') }}">Book a court now</a><a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
 <ul class="pills"><li>&#9889; Slot locks instantly</li><li>&#128274; No double bookings</li><li>&#128184; Just a {{ DEPOSIT }}% deposit</li></ul></div>
-<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div></section>
+<div class="orb" aria-hidden="true"><span><img src="{{ url_for('static', filename='ball.png') }}" alt=""></span><s></s></div></section>
 <div class="marq" aria-hidden="true"><div>{% for i in range(4) %}{% for s in SPORTS %}<span>{{ ICON[s] }} {{ s|upper }}</span>{% endfor %}<span>&#127942; LIGAS</span><span>&#128197; LIVE CALENDARS</span>{% endfor %}</div></div>
 <div class="stats"><div class="box stat"><b>{{ stats.venues }}</b><small>Venues</small></div><div class="box stat"><b>{{ stats.courts }}</b><small>Courts</small></div><div class="box stat"><b>{{ stats.ligas }}</b><small>Upcoming ligas</small></div><div class="box stat"><b>{{ HOLD }} min</b><small>Slot hold while you pay</small></div></div>
 <h2>How it works</h2><div class="steps"><div class="card"><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
