@@ -127,6 +127,23 @@ class T(unittest.TestCase):
         db.execute("update signups set expires='2000-01-01 00:00:00' where email=?", (em3,)); db.commit()
         self.assertIn("no longer valid", self.post(c3, "/verify", code=A.SENT_CODES[em3]).get_data(as_text=True))
 
+    def test_z_email_api(self):
+        import json as _j, unittest.mock as mock
+        seen = {}
+        class R:
+            status = 201
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+        def fake(req, timeout=0): seen["url"] = req.full_url; seen["key"] = req.get_header("Api-key"); seen["body"] = _j.loads(req.data); return R()
+        os.environ["BREVO_API_KEY"] = "k123"; os.environ["MAIL_FROM"] = "PlayCourt <me@gmail.com>"
+        try:
+            with mock.patch.object(A.urllib.request, "urlopen", fake):
+                self.assertEqual(A.send_code("to@x.ph", "Ana Bee", "123456"), "sent")
+        finally: os.environ.pop("BREVO_API_KEY"); os.environ.pop("MAIL_FROM")
+        self.assertEqual(seen["url"], "https://api.brevo.com/v3/smtp/email"); self.assertEqual(seen["key"], "k123")
+        self.assertEqual(seen["body"]["to"], [{"email": "to@x.ph"}]); self.assertEqual(seen["body"]["sender"]["email"], "me@gmail.com")
+        self.assertIn("123456", seen["body"]["textContent"])
+
     def test_z_hardening(self):
         # non-ASCII CSRF token must be a clean 400, not a crash
         c = A.app.test_client(); c.get("/")

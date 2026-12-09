@@ -5,7 +5,7 @@ Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD 
 Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
      PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
 """
-import base64, hashlib, os, re, secrets, smtplib, sqlite3, ssl, sys
+import base64, hashlib, json, os, re, secrets, smtplib, sqlite3, ssl, sys, urllib.request
 from email.message import EmailMessage
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -277,20 +277,32 @@ def new_vcode(): return "%06d" % secrets.randbelow(10 ** 6)
 def mask_email(e):
     a, _, d = e.partition("@"); return a[:1] + "***@" + d
 def send_code(email, name, code):
-    """Email the 6-digit code. Needs SMTP_HOST (+ SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_PORT) in the environment.
+    """Email the 6-digit code. Uses BREVO_API_KEY + MAIL_FROM (HTTPS) if set, else SMTP_HOST (+ SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_PORT) in the environment.
     Without SMTP_HOST the code is printed in the server console, which is only meant for local testing.
     Returns "sent", "console" or None (sending failed)."""
     if app.config.get("TESTING"): SENT_CODES[email] = code
+    subject = "Your PlayCourt verification code: %s" % code
+    text = ("Hi %s,\n\nYour PlayCourt verification code is:\n\n    %s\n\nIt expires in %d minutes. "
+            "If you did not try to sign up, you can ignore this email.\n\n- PlayCourt" % (name.split()[0], code, VERIFY_MIN))
+    if os.environ.get("BREVO_API_KEY"):   # HTTPS email API: works on hosts that block SMTP ports (e.g. Render free plan)
+        sender = os.environ.get("MAIL_FROM") or os.environ.get("SMTP_FROM") or ""
+        m = re.search(r"<([^>]+)>", sender); sender = (m.group(1) if m else sender).strip()
+        body = json.dumps({"sender": {"name": "PlayCourt", "email": sender}, "to": [{"email": email}], "subject": subject, "textContent": text}).encode()
+        req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=body, method="POST",
+                                     headers={"api-key": os.environ["BREVO_API_KEY"], "content-type": "application/json", "accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r: return "sent" if 200 <= r.status < 300 else None
+        except Exception as e:
+            print("[PlayCourt] Could not send email:", getattr(e, "read", lambda: b"")()[:300] or e, flush=True); return None
     host = os.environ.get("SMTP_HOST")
     if not host:
         if not app.config.get("TESTING"): print("\n  [PlayCourt] Email is not set up. Verification code for %s: %s\n" % (email, code), flush=True)
         return "console"
     msg = EmailMessage()
-    msg["Subject"] = "Your PlayCourt verification code: %s" % code
+    msg["Subject"] = subject
     msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER") or "no-reply@playcourt.ph"
     msg["To"] = email
-    msg.set_content("Hi %s,\n\nYour PlayCourt verification code is:\n\n    %s\n\nIt expires in %d minutes. "
-                    "If you did not try to sign up, you can ignore this email.\n\n- PlayCourt" % (name.split()[0], code, VERIFY_MIN))
+    msg.set_content(text)
     port = int(os.environ.get("SMTP_PORT", "587"))
     try:
         with (smtplib.SMTP_SSL(host, port, timeout=12, context=ssl.create_default_context()) if port == 465 else smtplib.SMTP(host, port, timeout=12)) as srv:
