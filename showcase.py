@@ -10,7 +10,7 @@ BASE_DIR = Path(__file__).resolve().parent / "static" / "models"
 
 # 1. Define paths for both models
 MODEL_1 = BASE_DIR / "tickleballs.glb"
-MODEL_2 = BASE_DIR / "your_second_model.glb"  # <-- Change to your second filename
+MODEL_2 = BASE_DIR / "Btball.glb"  # <-- Change to your second filename
 
 for m in (MODEL_1, MODEL_2):
     if not m.is_file():
@@ -28,8 +28,8 @@ for mesh_info in model_2.meshes:
 # 4. Pass both models as a list to the viewer
 o3d.visualization.draw(
     [
-        {"name": "Tickleballs Court", "geometry": model_1},
-        {"name": "Second Model", "geometry": model_2},
+        {"name": "Pickleballs Court", "geometry": model_1},
+        {"name": "Basketball", "geometry": model_2},
     ],
     bg_color=(0.1, 0.1, 0.1, 1.0),
     show_skybox=False,
