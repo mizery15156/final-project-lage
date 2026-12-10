@@ -1,8 +1,3 @@
-"""Desktop-only preview of the 3D court (the website does NOT use this file).
-
-Run:  pip install -r requirements-desktop.txt   ->   python showcase.py
-The website shows the same model at /showcase using the browser, no Python viewer needed.
-"""
 import sys
 from pathlib import Path
 
@@ -11,12 +6,32 @@ try:
 except ImportError:
     sys.exit("open3d is not installed. Run: pip install -r requirements-desktop.txt (needs Python 3.12 or older)")
 
-MODEL = Path(__file__).resolve().parent / "static" / "models" / "tickleballs.glb"   # works from any folder
-if not MODEL.is_file():
-    sys.exit("Model not found: %s" % MODEL)
+BASE_DIR = Path(__file__).resolve().parent / "static" / "models"
 
-# Load the court with its textures and materials
-model = o3d.io.read_triangle_model(str(MODEL))
+# 1. Define paths for both models
+MODEL_1 = BASE_DIR / "tickleballs.glb"
+MODEL_2 = BASE_DIR / "your_second_model.glb"  # <-- Change to your second filename
 
-# Open the viewer with balanced studio lighting
-o3d.visualization.draw(model, bg_color=(0.1, 0.1, 0.1, 1.0), show_skybox=False, ibl_intensity=15000)
+for m in (MODEL_1, MODEL_2):
+    if not m.is_file():
+        sys.exit(f"Model not found: {m}")
+
+# 2. Load both models
+model_1 = o3d.io.read_triangle_model(str(MODEL_1))
+model_2 = o3d.io.read_triangle_model(str(MODEL_2))
+
+# 3. Shift the second model to the right so they don't overlap
+# Adjust the '15.0' value depending on how wide your 3D models are
+for mesh_info in model_2.meshes:
+    mesh_info.mesh.translate((15.0, 0.0, 0.0))
+
+# 4. Pass both models as a list to the viewer
+o3d.visualization.draw(
+    [
+        {"name": "Tickleballs Court", "geometry": model_1},
+        {"name": "Second Model", "geometry": model_2},
+    ],
+    bg_color=(0.1, 0.1, 0.1, 1.0),
+    show_skybox=False,
+    ibl_intensity=15000,
+)
