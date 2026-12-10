@@ -224,4 +224,28 @@ class T(unittest.TestCase):
         self.assertIn("Registered teams", self.cap.get("/ligas").get_data(as_text=True))
         # password show/hide script runs only through the per-request nonce
         r = A.app.test_client().get("/login"); nonce = re.search(r'<script nonce="([^"]+)"', r.get_data(as_text=True)).group(1); self.assertIn("'nonce-%s'" % nonce, r.headers["Content-Security-Policy"])
+    def test_zz_court_photos(self):
+        import base64
+        o = A.app.test_client(); self.reg(o, "Photo Owner", "photo@x.ph", "owner")
+        self.post(o, "/owner/venue", name="Photo Hall", address="Tagum", open_h="8", close_h="10")
+        db = sqlite3.connect(A.DB)
+        vid = db.execute("select id from venues where name='Photo Hall'").fetchone()[0]
+        self.post(o, "/owner/court", venue_id=str(vid), name="Court P", sport="Futsal", rate="500")
+        cid = db.execute("select id from courts where venue_id=?", (vid,)).fetchone()[0]
+        jpg = b"\xff\xd8\xff" + b"x" * 200_000 + b"\xff\xd9"   # bigger than the 64 KB limit of other forms
+        url = "/owner/court/%d/photo" % cid
+        other = A.app.test_client(); self.reg(other, "Not Mine", "notmine@x.ph", "owner")
+        self.assertEqual(other.post(url, data={"t": tok(other), "photo": base64.b64encode(jpg).decode()}).status_code, 403)
+        self.assertIn("could not be used", self.post(o, url, photo=base64.b64encode(b"<script>" * 500).decode()).get_data(as_text=True))
+        self.assertIn("Photo added", self.post(o, url, photo=base64.b64encode(jpg).decode()).get_data(as_text=True))
+        pid, name = db.execute("select id, file from court_photos where court_id=?", (cid,)).fetchone()
+        try:
+            self.assertTrue(os.path.isfile(A.photo_path(name)))
+            self.assertIn(name, A.app.test_client().get("/venue/%d" % vid).get_data(as_text=True))
+            r = A.app.test_client().get("/static/uploads/courts/" + name); self.assertEqual(r.get_data(), jpg); r.close()
+            self.assertEqual(other.post("/owner/photo/%d/delete" % pid, data={"t": tok(other)}).status_code, 403)
+            self.assertIn("Photo removed", self.post(o, "/owner/photo/%d/delete" % pid).get_data(as_text=True))
+            self.assertFalse(os.path.isfile(A.photo_path(name)))
+        finally:
+            if os.path.isfile(A.photo_path(name)): os.remove(A.photo_path(name))
 if __name__ == "__main__": unittest.main(verbosity=2)

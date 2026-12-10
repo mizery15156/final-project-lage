@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS venues(id INTEGER PRIMARY KEY, owner_id INTEGER NOT N
   name TEXT NOT NULL, address TEXT NOT NULL, open_h INTEGER NOT NULL, close_h INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS courts(id INTEGER PRIMARY KEY, venue_id INTEGER NOT NULL REFERENCES venues(id),
   name TEXT NOT NULL, sport TEXT NOT NULL, rate INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS court_photos(id INTEGER PRIMARY KEY, court_id INTEGER NOT NULL REFERENCES courts(id),
+  file TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS slots(id INTEGER PRIMARY KEY, court_id INTEGER NOT NULL REFERENCES courts(id),
   day TEXT NOT NULL, hour INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'open' CHECK(status IN('open','pending','booked','closed')), UNIQUE(court_id,day,hour));
@@ -139,6 +141,15 @@ def pw_err(pw, confirm):
 app = Flask(__name__)
 MODEL_REL = "models/tickleballs.glb"        # lives in static/models/ so Flask serves it at /static/models/tickleballs.glb
 def model_path(): return os.path.join(app.static_folder, MODEL_REL)
+PHOTO_REL = "uploads/courts"                # court photos are saved in static/uploads/courts/
+MAX_PHOTOS = 6                              # per court
+def photo_path(name): return os.path.join(app.static_folder, PHOTO_REL, name)
+def court_photos(venue_id):
+    """{court_id: [photo rows]} for one venue. Rows whose file is missing from static/ are skipped."""
+    out = {}
+    for p in q("SELECT p.* FROM court_photos p JOIN courts c ON c.id=p.court_id WHERE c.venue_id=? ORDER BY p.id", venue_id):
+        if os.path.isfile(photo_path(p["file"])): out.setdefault(p["court_id"], []).append(p)
+    return out
 def csp(nonce, three_d=False):
     """Strict policy everywhere. Only /showcase may also load <model-viewer> from Google's CDN and fetch the GLB model."""
     if not three_d: return "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-%s'; img-src 'self'; form-action 'self'; base-uri 'none'" % nonce
@@ -224,6 +235,7 @@ def safe_next(n):
 @app.before_request
 def _pre():
     if request.endpoint == "static": g.user = None; return   # model/static downloads need no session or database
+    if request.endpoint == "add_photo": request.max_content_length = 400 * 1024   # must be set before request.form is read
     session.setdefault("t", secrets.token_hex(16))
     g.user = None
     g.nonce = secrets.token_urlsafe(16)   # per-request nonce so only our inline script may run
@@ -683,7 +695,7 @@ def venue(id):
     session["seen"] = ([id] + [i for i in session.get("seen", []) if i != id])[:6]   # "Recently viewed" in Discoveries
     owner = one("SELECT id, name, photo_v, active FROM users WHERE id=?", v["owner_id"])
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts, owner=owner,
-                           grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **nav_days(d, lo, hi))
+                                                      photos=court_photos(id), MAX_PHOTOS=MAX_PHOTOS, grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **nav_days(d, lo, hi))
 
 @app.get("/showcase")
 def showcase():
@@ -735,6 +747,37 @@ def add_court():
     if not 1 <= len(name) <= 40 or f.get("sport") not in SPORTS or r is None: flash("Check the court name, sport and hourly rate (P1-P100,000).", "err")
     else: ex("INSERT INTO courts(venue_id,name,sport,rate) VALUES(?,?,?,?)", v["id"], name, f["sport"], r); flash("Court added.", "ok")
     return redirect(url_for("venue", id=v["id"]))
+
+@app.post("/owner/court/<int:id>/photo")
+@need("owner")
+def add_photo(id):
+    c = one("SELECT * FROM courts WHERE id=?", id) or abort(404)
+    own_venue(c["venue_id"])
+    # the browser shrinks the picture to a JPEG before upload (see base.html), so no image library is needed here
+    try: data = base64.b64decode(request.form.get("photo", ""), validate=True)
+    except (ValueError, TypeError): data = b""
+    if not (1000 <= len(data) <= 230_000 and data[:3] == b"\xff\xd8\xff" and data.rstrip(b"\0")[-2:] == b"\xff\xd9"):
+        flash("That picture could not be used. Choose a JPG or PNG photo and try again.", "err")
+    elif len(court_photos(c["venue_id"]).get(id, [])) >= MAX_PHOTOS:
+        flash("A court can have up to %d photos. Remove one first." % MAX_PHOTOS, "err")
+    else:
+        name = secrets.token_hex(16) + ".jpg"   # never use the uploaded file name
+        os.makedirs(photo_path(""), exist_ok=True)
+        with open(photo_path(name), "wb") as f: f.write(data)
+        ex("INSERT INTO court_photos(court_id,file) VALUES(?,?)", id, name)
+        flash("Photo added to %s." % c["name"], "ok")
+    return redirect(url_for("venue", id=c["venue_id"], _anchor="photos"))
+
+@app.post("/owner/photo/<int:id>/delete")
+@need("owner")
+def delete_photo(id):
+    p = one("SELECT p.*, c.venue_id FROM court_photos p JOIN courts c ON c.id=p.court_id WHERE p.id=?", id) or abort(404)
+    own_venue(p["venue_id"])
+    ex("DELETE FROM court_photos WHERE id=?", id)
+    try: os.remove(photo_path(p["file"]))
+    except FileNotFoundError: pass
+    flash("Photo removed.", "ok")
+    return redirect(url_for("venue", id=p["venue_id"], _anchor="photos"))
 
 @app.post("/owner/slot/<int:id>/toggle")
 @need("owner")
@@ -1024,6 +1067,8 @@ img.av{object-fit:cover;display:inline-block;background:#0a1020}.av.md{width:3.2
 .iconbtn{display:inline-grid;place-items:center;width:2.4rem;height:2.4rem;border-radius:12px;border:1px solid var(--line);background:#ffffff0c;text-decoration:none}.show-sm{display:none}
 .dd-panel .new{margin-left:auto;font-size:.7rem;font-weight:800;color:#0a1200;background:var(--lime);padding:.05rem .45rem;border-radius:99px}
 .bio{white-space:pre-line;margin:.5rem 0 0;color:#c4cfe8;max-width:560px}
+.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:.8rem;margin:.5rem 0}.gallery figure{margin:0;display:flex;flex-direction:column;gap:.4rem;align-items:flex-start}
+.gallery img{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:12px;border:1px solid var(--line)}
 .photo-row{display:flex;align-items:center;gap:1rem;margin-bottom:.9rem}.photo-row .hint{margin:.4rem 0 0}
 .filebtn{position:relative;overflow:hidden}.filebtn input{position:absolute;inset:0;opacity:0;cursor:pointer}
 .vowner{display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center}.vowner a{display:inline-flex;align-items:center;gap:.5rem;color:#fff;font-weight:700;text-decoration:none;background:#0004;padding:.25rem .8rem .25rem .25rem;border-radius:99px}
@@ -1102,6 +1147,16 @@ var q=.88,d;do{d=c.toDataURL('image/jpeg',q);q-=.12}while(d.length>58000&&q>.3);
 document.getElementById('photo-data').value=d.split(',')[1];c.hidden=false;document.getElementById('photo-cur').hidden=true;
 document.getElementById('photo-save').disabled=false;msg.textContent='Looks good? Press Save picture.'})
 .catch(function(){msg.textContent='We could not read that file. Choose a JPG or PNG photo.'})});
+document.querySelectorAll('.court-photo').forEach(function(inp){inp.addEventListener('change',function(){
+var f=inp.files[0],msg=document.getElementById('court-photo-msg');if(!f)return;
+if(!window.createImageBitmap){msg.textContent='Your browser cannot resize photos. Try another browser.';return}
+msg.textContent='Uploading...';
+createImageBitmap(f).then(function(img){var c=document.createElement('canvas'),x=c.getContext('2d'),max=1280,q=.85,d;
+do{var k=Math.min(1,max/Math.max(img.width,img.height));c.width=Math.round(img.width*k);c.height=Math.round(img.height*k);
+x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(img,0,0,c.width,c.height);
+d=c.toDataURL('image/jpeg',q);max*=.85;q=Math.max(.5,q-.07)}while(d.length>300000);
+var form=inp.closest('form');form.elements.photo.value=d.split(',')[1];form.submit()})
+.catch(function(){msg.textContent='We could not read that file. Choose a JPG or PNG photo.'})})});
 document.querySelectorAll('[data-geo]').forEach(function(b){b.addEventListener('click',function(){
 var out=document.getElementById('geo-msg'),fill=b.getAttribute('data-geo')==='fill';
 if(!navigator.geolocation){out.textContent='Your browser cannot share its location.';return}
@@ -1253,6 +1308,14 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 {% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">Log in to book</a>
 {% else %}<span class="chip {{ s.status }}">{{ s.status|capitalize }}</span>{% endif %}</td>{% endfor %}</tr>{% endfor %}</table></div>
 <p class="mut">Deposit to reserve a slot: {{ DEPOSIT }}% of the hourly rate (non-refundable). A pending slot is held for {{ HOLD }} minutes.</p>{% endif %}
+{% if courts and (mine or photos) %}<div class="box panel" id="photos"><h3>&#128247; Court photos</h3>
+{% if mine %}<p class="mut">Players see these on your venue page. Up to {{ MAX_PHOTOS }} per court.</p><p id="court-photo-msg" class="hint" role="status"></p>{% endif %}
+{% for c in courts %}{% set list = photos.get(c.id, []) %}{% if mine or list %}<h4>{{ ICON[c.sport] }} {{ c.name }}</h4>
+<div class="gallery">{% for p in list %}<figure><a href="{{ url_for('static', filename='uploads/courts/' ~ p.file) }}" target="_blank"><img src="{{ url_for('static', filename='uploads/courts/' ~ p.file) }}" alt="Photo of {{ c.name }}" loading="lazy"></a>
+{% if mine %}<form method="post" action="{{ url_for('delete_photo', id=p.id) }}">{{ csrf() }}<button class="btn warn sm">Remove</button></form>{% endif %}</figure>{% endfor %}</div>
+{% if mine and list|length < MAX_PHOTOS %}<form method="post" action="{{ url_for('add_photo', id=c.id) }}">{{ csrf() }}<input type="hidden" name="photo">
+<label class="btn ghost sm filebtn">Add a photo<input type="file" class="court-photo" accept="image/*"></label></form>{% endif %}{% endif %}{% endfor %}
+</div>{% endif %}
 {% if mine %}<div class="box panel">
 <h3>&#10133; Add a court</h3>
 <p class="mut">Each court gets its own column on the calendar above.</p>
@@ -1632,5 +1695,6 @@ def init(demo=False):
     c.commit(); c.close()
 
 init(demo="--demo" in sys.argv)
+
 if __name__ == "__main__":
     app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")), debug=False)
