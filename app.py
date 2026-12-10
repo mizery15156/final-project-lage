@@ -5,7 +5,8 @@ Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD 
 Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
      PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
 """
-import base64, hashlib, os, re, secrets, sqlite3, sys
+import base64, hashlib, json, os, re, secrets, smtplib, sqlite3, ssl, sys, urllib.request
+from email.message import EmailMessage
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -29,6 +30,9 @@ HOLD_MIN = 10      # minutes a pending slot stays locked
 SPORTS = ["Basketball", "Badminton", "Futsal", "Pickleball"]
 TS = "%Y-%m-%d %H:%M:%S"
 ICON = {"Basketball": "\U0001F3C0", "Badminton": "\U0001F3F8", "Futsal": "\u26BD", "Pickleball": "\U0001F3D3"}
+
+# Barangay centers for the "no GPS" fallback. Add more: copy each barangay's lat/lng from Google Maps.
+BARANGAYS = {"Tagum City center": (7.4478, 125.8078)}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
@@ -54,6 +58,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_slot ON bookings(slot_id)
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, msg TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS signups(email TEXT PRIMARY KEY, name TEXT NOT NULL, pw TEXT NOT NULL, role TEXT NOT NULL,
+  code TEXT NOT NULL, expires TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, sent TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
 CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
 CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
@@ -70,6 +76,12 @@ def peso(c): return "\u20b1{:,.2f}".format((c or 0) / 100)
 def hl(h):
     h = h % 24 if h != 24 else 0
     return "%d:00 %s" % (h % 12 or 12, "AM" if h < 12 else "PM")
+def hlabel(h):
+    """Dropdown text: 0 = 12:00 AM (midnight), 12 = 12:00 PM (noon), 24 = 12:00 AM at the end of the day."""
+    return hl(h) + (" (midnight)" if h == 0 else " (noon)" if h == 12 else " (midnight, end of day)" if h == 24 else "")
+HOURS_OPEN = [(h, hlabel(h)) for h in range(0, 24)]     # opening time choices: 12:00 AM ... 11:00 PM
+HOURS_CLOSE = [(h, hlabel(h)) for h in range(1, 25)]    # closing time choices: 1:00 AM ... 12:00 AM (end of day)
+def hrs(o, c): return "Open 24 hours" if (o, c) == (0, 24) else "Open %s to %s" % (hl(o), hl(c))
 def toint(x):
     try: v = int(str(x).strip())
     except (TypeError, ValueError): return None
@@ -106,6 +118,19 @@ def tofloat(x, lo, hi):
     try: v = float(str(x).strip())
     except (TypeError, ValueError): return None
     return v if lo <= v <= hi else None   # also rejects nan/inf
+def parse_coords(text):
+    """Pull (lat, lng) from a pasted Google Maps link or a plain '7.4478, 125.8078'."""
+    t = str(text or "")[:300]
+    for pat in (r"@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)",
+                r"!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)",
+                r"[?&](?:q|ll|query)=(-?\d{1,2}\.\d+)(?:,|%2C)(-?\d{1,3}\.\d+)",
+                r"^\s*(-?\d{1,2}\.\d+)\s*[, ]\s*(-?\d{1,3}\.\d+)\s*$"):
+        m = re.search(pat, t)
+        if m:
+            lat, lng = tofloat(m[1], -90, 90), tofloat(m[2], -180, 180)
+            if lat is not None and lng is not None:
+                return lat, lng
+    return None
 def like(s): return "%" + re.sub(r"([\\%_])", r"\\\1", s) + "%"   # LIKE pattern with wildcards escaped
 def pw_err(pw, confirm):
     return ("Password must be 8-100 characters." if not 8 <= len(pw) <= 100 else
@@ -219,7 +244,7 @@ def _sec(r):
 @app.context_processor
 def _ctx():
     return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
+                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE, initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON, BARANGAYS=BARANGAYS, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
 def need(*roles):
@@ -242,6 +267,56 @@ for _c in (400, 403, 404, 405, 413, 500): app.register_error_handler(_c, _err)
 @app.errorhandler(sqlite3.OperationalError)
 def _busy(e): return render_template("err.html", code=503, name="Busy", msg=ERR[503]), 503
 
+# ---------------------------------------------------------------- email verification (sign-up code)
+VERIFY_MIN = 10      # minutes a sign-up code stays valid
+VERIFY_TRIES = 5     # wrong guesses allowed per code
+RESEND_SEC = 60      # seconds to wait before a new code can be sent
+SENT_CODES = {}      # only filled while TESTING, so unit tests can read the code
+def vhash(email, code): return hashlib.sha256((app.config["SECRET_KEY"] + email + str(code)).encode()).hexdigest()
+def new_vcode(): return "%06d" % secrets.randbelow(10 ** 6)
+def mask_email(e):
+    a, _, d = e.partition("@"); return a[:1] + "***@" + d
+def send_code(email, name, code):
+    """Email the 6-digit code. Uses BREVO_API_KEY + MAIL_FROM (HTTPS) if set, else SMTP_HOST (+ SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_PORT) in the environment.
+    Without SMTP_HOST the code is printed in the server console, which is only meant for local testing.
+    Returns "sent", "console" or None (sending failed)."""
+    if app.config.get("TESTING"): SENT_CODES[email] = code
+    subject = "Your PlayCourt verification code: %s" % code
+    text = ("Hi %s,\n\nYour PlayCourt verification code is:\n\n    %s\n\nIt expires in %d minutes. "
+            "If you did not try to sign up, you can ignore this email.\n\n- PlayCourt" % (name.split()[0], code, VERIFY_MIN))
+    if os.environ.get("BREVO_API_KEY"):   # HTTPS email API: works on hosts that block SMTP ports (e.g. Render free plan)
+        sender = os.environ.get("MAIL_FROM") or os.environ.get("SMTP_FROM") or ""
+        m = re.search(r"<([^>]+)>", sender); sender = (m.group(1) if m else sender).strip()
+        body = json.dumps({"sender": {"name": "PlayCourt", "email": sender}, "to": [{"email": email}], "subject": subject, "textContent": text}).encode()
+        req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=body, method="POST",
+                                     headers={"api-key": os.environ["BREVO_API_KEY"], "content-type": "application/json", "accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r: return "sent" if 200 <= r.status < 300 else None
+        except Exception as e:
+            print("[PlayCourt] Could not send email:", getattr(e, "read", lambda: b"")()[:300] or e, flush=True); return None
+    host = os.environ.get("SMTP_HOST")
+    if not host:
+        if not app.config.get("TESTING"): print("\n  [PlayCourt] Email is not set up. Verification code for %s: %s\n" % (email, code), flush=True)
+        return "console"
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER") or "no-reply@playcourt.ph"
+    msg["To"] = email
+    msg.set_content(text)
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    try:
+        with (smtplib.SMTP_SSL(host, port, timeout=12, context=ssl.create_default_context()) if port == 465 else smtplib.SMTP(host, port, timeout=12)) as srv:
+            if port != 465: srv.starttls(context=ssl.create_default_context())
+            if os.environ.get("SMTP_USER"): srv.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
+            srv.send_message(msg)
+        return "sent"
+    except Exception as e:
+        print("[PlayCourt] Could not send email:", e, flush=True); return None
+def say_sent(how, email):
+    if how == "sent": flash("We sent a 6-digit code to %s." % mask_email(email), "ok")
+    elif how == "console": flash("Email is not set up on this server, so the code was printed in the server console (local testing).", "ok")
+    else: flash("We could not send the email. Check the address, then press Send a new code.", "err")
+
 # ---------------------------------------------------------------- public + auth
 @app.get("/")
 def home():
@@ -252,6 +327,12 @@ def home():
     vs = q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v JOIN courts c ON c.venue_id=v.id "
            + ("WHERE " + " AND ".join(where) + " " if where else "") + "GROUP BY v.id "
            + ("HAVING MIN(c.rate)<=? " if mx and mx > 0 else "") + "ORDER BY v.name", *(a + ([mx * 100] if mx and mx > 0 else [])))
+    lat, lng = tofloat(request.args.get("lat"), -90, 90), tofloat(request.args.get("lng"), -180, 180)
+    vs = [dict(v) for v in vs]
+    if lat is not None and lng is not None:
+        for v in vs:
+            v["km"] = km(lat, lng, v["lat"], v["lng"]) if v["lat"] is not None else None
+        vs.sort(key=lambda v: (v["km"] is None, v["km"] or 0))
     stats = one("SELECT (SELECT COUNT(*) FROM venues) venues, (SELECT COUNT(*) FROM courts) courts, (SELECT COUNT(*) FROM ligas WHERE starts>=?) ligas", today().isoformat())
     return render_template("home.html", venues=vs, sport=sport, stats=stats, find=find, mx=mx if mx and mx > 0 else None)
 
@@ -265,15 +346,57 @@ def register():
                pw_err(pw, confirm) or
                ("Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None))
         if not err:
-            try:
-                code = new_code()
-                ex("INSERT INTO users(name,email,pw,role,recovery) VALUES(?,?,?,?,?)", name, email, generate_password_hash(pw), role,
-                   generate_password_hash(norm_code(code)))
-                session["newcode"] = code
-                flash("Account created. Save your recovery code, then log in.", "ok"); return redirect(url_for("recovery_code"))
-            except sqlite3.IntegrityError: err = "That email is already registered."
+            ex("DELETE FROM signups WHERE expires<?", now())
+            old = one("SELECT sent FROM signups WHERE email=?", email)
+            if one("SELECT 1 FROM users WHERE email=?", email): err = "That email is already registered."
+            elif old and (local_now() - datetime.strptime(old["sent"], TS)).total_seconds() < RESEND_SEC:
+                err = "A code was just sent to that email. Please wait a minute before trying again."
+            else:
+                code = new_vcode()
+                ex("INSERT OR REPLACE INTO signups(email,name,pw,role,code,expires,tries,sent) VALUES(?,?,?,?,?,?,0,?)", email, name,
+                   generate_password_hash(pw), role, vhash(email, code), (local_now() + timedelta(minutes=VERIFY_MIN)).strftime(TS), now())
+                session["vemail"] = email
+                say_sent(send_code(email, name, code), email); return redirect(url_for("verify"))
         flash(err, "err")
     return render_template("register.html")
+
+@app.route("/verify", methods=["GET", "POST"])
+def verify():
+    """Step 2 of sign-up: the account is only created after the emailed code is typed correctly."""
+    email = session.get("vemail"); s = one("SELECT * FROM signups WHERE email=?", email) if email else None
+    if not s:
+        flash("Fill in the sign-up form first.", "err"); return redirect(url_for("register"))
+    if s["expires"] < now() or s["tries"] >= VERIFY_TRIES:
+        ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None)
+        flash("That code is no longer valid. Please sign up again.", "err"); return redirect(url_for("register"))
+    if request.method == "POST":
+        code = re.sub(r"\D", "", request.form.get("code", ""))[:6]
+        if len(code) == 6 and secrets.compare_digest(vhash(email, code), s["code"]):
+            rec = new_code()
+            try:
+                ex("INSERT INTO users(name,email,pw,role,recovery) VALUES(?,?,?,?,?)", s["name"], email, s["pw"], s["role"],
+                   generate_password_hash(norm_code(rec)))
+            except sqlite3.IntegrityError:
+                ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None)
+                flash("That email is already registered.", "err"); return redirect(url_for("login"))
+            ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None); session["newcode"] = rec
+            flash("Email verified and account created. Save your recovery code, then log in.", "ok"); return redirect(url_for("recovery_code"))
+        ex("UPDATE signups SET tries=tries+1 WHERE email=?", email)
+        flash("Wrong code. %d %s left." % (max(VERIFY_TRIES - s["tries"] - 1, 0), "try" if VERIFY_TRIES - s["tries"] - 1 == 1 else "tries"), "err")
+    return render_template("verify.html", email=mask_email(email), minutes=VERIFY_MIN)
+
+@app.post("/verify/resend")
+def verify_resend():
+    email = session.get("vemail"); s = one("SELECT * FROM signups WHERE email=?", email) if email else None
+    if not s: return redirect(url_for("register"))
+    wait = RESEND_SEC - (local_now() - datetime.strptime(s["sent"], TS)).total_seconds()
+    if wait > 0: flash("Please wait %d more seconds before asking for a new code." % (int(wait) + 1), "err")
+    else:
+        code = new_vcode()
+        ex("UPDATE signups SET code=?, expires=?, tries=0, sent=? WHERE email=?", vhash(email, code),
+           (local_now() + timedelta(minutes=VERIFY_MIN)).strftime(TS), now(), email)
+        say_sent(send_code(email, s["name"], code), email)
+    return redirect(url_for("verify"))
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -466,6 +589,8 @@ def discover():
     """Discoveries: venues near you (browser location), popular this month, recently viewed, newly added."""
     a = request.args; sport = a.get("sport"); sport = sport if sport in SPORTS else None
     lat, lng = tofloat(a.get("lat"), -90, 90), tofloat(a.get("lng"), -180, 180)
+    if lat is None and a.get("brgy") in BARANGAYS:
+        lat, lng = BARANGAYS[a.get("brgy")]
     rad = toint(a.get("r")); rad = rad if rad in (5, 10, 25, 50) else 10
     vs = venue_cards(sport); by = {v["id"]: v for v in vs}; near, far = None, False
     if lat is not None and lng is not None:
@@ -487,9 +612,13 @@ def venue_location(id):
     if f.get("clear"):
         ex("UPDATE venues SET lat=NULL, lng=NULL WHERE id=?", v["id"]); flash("Location removed. The venue no longer shows in \"Near you\".", "ok")
     else:
-        lat, lng = tofloat(f.get("lat"), -90, 90), tofloat(f.get("lng"), -180, 180)
-        if lat is None or lng is None: flash("Enter a latitude (-90 to 90) and longitude (-180 to 180), or press \"Use my current location\".", "err")
-        else: ex("UPDATE venues SET lat=?, lng=? WHERE id=?", round(lat, 6), round(lng, 6), v["id"]); flash("Location saved. Players nearby can now find this venue in Discoveries.", "ok")
+        pair = parse_coords(f.get("maplink"))
+        lat, lng = pair if pair else (tofloat(f.get("lat"), -90, 90), tofloat(f.get("lng"), -180, 180))
+        if lat is None or lng is None:
+            flash("Paste a full Google Maps link, or enter a latitude (-90 to 90) and longitude (-180 to 180), or press \"Use my current location\".", "err")
+        else:
+            ex("UPDATE venues SET lat=?, lng=? WHERE id=?", round(lat, 6), round(lng, 6), v["id"])
+            flash("Location saved. Players nearby can now find this venue in Discoveries.", "ok")
     return redirect(url_for("venue", id=v["id"]))
 
 # ---------------------------------------------------------------- dashboards
@@ -754,7 +883,7 @@ body:before{background:var(--vi);top:-26vmax;left:-18vmax}body:after{background:
 @keyframes drift{to{transform:translate(9vmax,7vmax) scale(1.18)}}@keyframes rise{from{opacity:0;transform:translateY(22px)}}
 @keyframes shine{to{background-position:200% center}}@keyframes bounce{0%,100%{transform:translateY(0) rotate(0)}50%{transform:translateY(-28px) rotate(20deg)}}
 @keyframes pulse{0%{box-shadow:0 0 0 0 #c6ff3daa}100%{box-shadow:0 0 0 20px #c6ff3d00}}@keyframes marq{to{transform:translateX(-50%)}}@keyframes blink{50%{opacity:.3}}
-@keyframes hop{50%{transform:translateY(-3px) rotate(25deg)}}
+@keyframes floaty{0%,100%{transform:translateY(0)}50%{transform:translateY(-22px)}}@keyframes hop{50%{transform:translateY(-3px) rotate(25deg)}}
 @keyframes squash{0%,100%{transform:scaleX(1);opacity:.5}50%{transform:scaleX(.55);opacity:.2}}
 a{color:var(--cy)}
 header{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:.5rem 1.2rem;align-items:center;justify-content:space-between;padding:.75rem 1.2rem;background:#060a13b8;backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
@@ -770,7 +899,7 @@ h1{font-size:2rem;letter-spacing:-1px;margin:.2rem 0 .6rem;line-height:1.1}h2{ma
 .hero p{color:#c4cfe8;font-size:1.12rem;max-width:520px}.eyebrow{display:inline-flex;align-items:center;gap:.5rem;padding:.3rem .85rem;border-radius:99px;background:#ffffff12;border:1px solid var(--line);font-size:.85rem;font-weight:700;color:#dfe8ff}
 .eyebrow i{width:.55rem;height:.55rem;border-radius:50%;background:var(--lime);animation:blink 1.3s infinite;box-shadow:0 0 10px var(--lime)}
 .cta{display:flex;flex-wrap:wrap;gap:.8rem;margin:1.4rem 0}.pills{display:flex;flex-wrap:wrap;gap:.5rem;list-style:none;padding:0;margin:0}.pills li{padding:.3rem .8rem;border-radius:99px;background:#ffffff10;border:1px solid var(--line);font-size:.88rem;font-weight:600}
-.orb{position:absolute;right:6%;top:50%;margin-top:-90px;width:180px;text-align:center;z-index:1}.orb span{display:block;font-size:8rem;line-height:1;animation:bounce 2.2s ease-in-out infinite;filter:drop-shadow(0 18px 30px #ff8a3d66)}.orb s{display:block;height:14px;margin:.6rem 20px 0;border-radius:50%;background:#000;filter:blur(6px);animation:squash 2.2s ease-in-out infinite}
+.orb{position:absolute;right:5%;top:50%;margin-top:-120px;width:250px;text-align:center;z-index:1}.orb span img{display:block;width:100%;height:auto}.orb span{display:block;font-size:8rem;line-height:1;animation:floaty 2.2s ease-in-out infinite;filter:drop-shadow(0 18px 30px #ff8a3d66)}.orb s{display:block;height:14px;margin:.6rem 20px 0;border-radius:50%;background:#000;filter:blur(6px);animation:squash 2.2s ease-in-out infinite}
 .marq{overflow:hidden;margin:1.2rem 0;border-block:1px solid var(--line);padding:.7rem 0;background:#ffffff08;mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent);-webkit-mask-image:linear-gradient(90deg,transparent,#000 8%,#000 92%,transparent)}
 .marq div{display:flex;gap:2.5rem;width:max-content;animation:marq 28s linear infinite}.marq span{font-weight:900;letter-spacing:.14em;font-size:.95rem;color:#cfd9f3;white-space:nowrap}
 .btn,button.btn,.go{display:inline-block;background:linear-gradient(135deg,var(--lime),#7dff8a);color:#0a1200;font-weight:800;border:0;border-radius:12px;padding:.6rem 1.2rem;text-decoration:none;cursor:pointer;font:inherit;font-weight:800;box-shadow:0 8px 24px -8px #c6ff3d99;transition:transform .18s,box-shadow .18s,filter .18s}
@@ -853,7 +982,7 @@ button.chip,a.chip{cursor:pointer;transition:transform .15s,box-shadow .15s}butt
   body{background:#fff;color:#000}.box,.receipt{background:none;border-color:#999;color:#000}.mut,small,.sum dt{color:#444}.receipt .ref{color:#000}}
 .fnav{justify-content:center;margin-bottom:.6rem}.fnav a{color:#cdd8f0}footer p{margin:0}
 .fsm{font-size:.75rem;opacity:.7;margin-top:.3rem!important}
-.errpg{text-align:center;padding:2rem 0}.errpg .orb{position:static;margin:0 auto 1rem}.errpg .cta{justify-content:center}.errpg h1{font-size:2.6rem}
+.errpg{text-align:center;padding:2rem 0}.errpg .orb{position:static;margin:0 auto 1rem;width:200px}.errpg .cta{justify-content:center}.errpg h1{font-size:2.6rem}
 .terms{margin:0;font-size:.8rem;color:var(--mut)}.auth-note{position:relative;margin:1.2rem 0 0;font-size:.85rem;opacity:.85}
 .role b{font-size:.95rem}.role small{font-size:.78rem;font-weight:500}.role:hover span{transform:translateY(-2px)}
 .role input:checked+span{border-color:var(--lime);box-shadow:0 0 0 1px var(--lime),0 10px 26px -12px #c6ff3d99;background:#c6ff3d10}.role input:focus-visible+span{outline:2px solid var(--lime);outline-offset:2px}
@@ -981,12 +1110,12 @@ navigator.geolocation.getCurrentPosition(function(p){var c=p.coords;
 if(fill){document.getElementById('lat').value=c.latitude.toFixed(6);document.getElementById('lng').value=c.longitude.toFixed(6);
 out.textContent='Filled in. Press Save location.';b.disabled=false;return}
 var u=new URL(location.href);u.searchParams.set('lat',c.latitude.toFixed(3));u.searchParams.set('lng',c.longitude.toFixed(3));
-location.href=u.pathname+u.search+'#near'},
+location.href=u.pathname+u.search+(b.getAttribute('data-hash')||'#near')},
 function(e){b.disabled=false;out.textContent=e.code===1?'Location access was blocked. Allow it in your browser settings, or search by barangay instead.':'We could not find your location. Try again, or search by barangay instead.'},
 {enableHighAccuracy:true,timeout:12000,maximumAge:60000})})});
 </script></body></html>"""
 T["err.html"] = """{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
-<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div><p class="eyebrow">Error {{ code }}</p>
+<div class="orb" aria-hidden="true"><span><img src="{{ url_for('static', filename='ball.png') }}" alt=""></span><s></s></div><p class="eyebrow">Error {{ code }}</p>
 <h1>{{ 'Out of bounds!' if code==404 else name }}</h1><p class="mut">{{ msg }}</p>
 <p class="cta"><a class="btn" href="{{ url_for('home') }}">Back home</a><a class="btn ghost" href="{{ url_for('play') }}">Book a court</a></p>
 {% if code==403 and not user %}<p class="mut"><a href="{{ url_for('login') }}">Log in</a> to continue.</p>{% endif %}</section>{% endblock %}"""
@@ -996,7 +1125,7 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
 <p>Reserve basketball, badminton, futsal and pickleball courts in seconds and register your team in local ligas. Live calendars, instant slot lock, zero double bookings.</p>
 <div class="cta"><a class="btn big pulse" href="{{ url_for('play') }}">Book a court now</a><a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
 <ul class="pills"><li>&#9889; Slot locks instantly</li><li>&#128274; No double bookings</li><li>&#128184; Just a {{ DEPOSIT }}% deposit</li></ul></div>
-<div class="orb" aria-hidden="true"><span>&#127936;</span><s></s></div></section>
+<div class="orb" aria-hidden="true"><span><img src="{{ url_for('static', filename='ball.png') }}" alt=""></span><s></s></div></section>
 <div class="marq" aria-hidden="true"><div>{% for i in range(4) %}{% for s in SPORTS %}<span>{{ ICON[s] }} {{ s|upper }}</span>{% endfor %}<span>&#127942; LIGAS</span><span>&#128197; LIVE CALENDARS</span>{% endfor %}</div></div>
 <div class="stats"><div class="box stat"><b>{{ stats.venues }}</b><small>Venues</small></div><div class="box stat"><b>{{ stats.courts }}</b><small>Courts</small></div><div class="box stat"><b>{{ stats.ligas }}</b><small>Upcoming ligas</small></div><div class="box stat"><b>{{ HOLD }} min</b><small>Slot hold while you pay</small></div></div>
 <h2>How it works</h2><div class="steps"><div class="card"><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
@@ -1010,7 +1139,8 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
   <label>Max price per hour (PHP)<input type="number" name="max" min="1" value="{{ mx or '' }}" placeholder="Any"></label>
   <button class="go">Search</button>{% if find or mx %}<a href="{{ url_for('home', sport=sport) }}#venues">Clear</a>{% endif %}
 </form>
-<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p></a>
+<p><button type="button" class="btn ghost sm" data-geo="go" data-hash="#venues">&#128205; Sort by nearest</button> <span id="geo-msg" class="hint" role="status"></span></p>
+<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3>{% if v.km is defined and v.km is not none %}<p class="price">{{ ('%.1f km away' % v.km) if v.km >= 1 else ('%d m away' % (v.km * 1000)) }}</p>{% endif %}<p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p></a>
 {% else %}<p class="mut">{{ 'No venues match your search. Try another barangay or a higher price.' if find or mx else 'No venues listed yet.' }}</p>{% endfor %}</div>
 <section class="owner-cta box">
   <div>
@@ -1069,6 +1199,22 @@ T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock
   </div>
   {% include "auth_side.html" %}
 </div>{% endblock %}"""
+T["verify.html"] = """{% extends "base.html" %}{% block t %}Verify email{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Check your email</h1>
+    <p class="mut">Enter the 6-digit code we sent to <b>{{ email }}</b>. It expires in {{ minutes }} minutes.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <label>Verification code<input name="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" autofocus placeholder="000000" style="font-size:1.9rem;letter-spacing:.5em;text-align:center;font-weight:800"></label>
+      <button class="go">Verify and create account</button>
+    </form>
+    <form method="post" action="{{ url_for('verify_resend') }}" style="margin-top:1rem">{{ csrf() }}
+      <p class="mut">Did not get it? Check your spam folder, or <button class="btn ghost sm">Send a new code</button></p>
+    </form>
+    <p class="mut"><a href="{{ url_for('register') }}">Use a different email</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}"""
 T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{% block c %}
 <div class="auth">
   <div class="auth-main">
@@ -1085,7 +1231,7 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
   {% include "auth_side.html" %}
 </div>{% endblock %}"""
 T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblock %}{% block c %}
-<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; open {{ hl(v.open_h) }} to {{ hl(v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p>
+<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; {{ hrs(v.open_h, v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p>
 {% if owner and owner.active %}<p class="vowner"><a href="{{ url_for('person', id=owner.id) }}">{{ av(owner) }} Managed by {{ owner.name }}</a>
 {% if v.lat is not none %}<a href="https://www.google.com/maps/dir/?api=1&amp;destination={{ v.lat }},{{ v.lng }}" target="_blank" rel="noopener">&#129517; Directions</a>{% endif %}</p>{% endif %}</div>
 <form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
@@ -1118,6 +1264,7 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 <p class="mut">{{ 'Saved. Players near this spot will see your venue under Discoveries &rarr; Near you.'|safe if v.lat is not none
   else 'Not set yet. Add it so nearby players find your venue in Discoveries. Easiest: stand at the venue and press the button.' }}</p>
 <form class="inl" method="post" action="{{ url_for('venue_location', id=v.id) }}">{{ csrf() }}
+<label>Paste a Google Maps link<input name="maplink" maxlength="300" placeholder="https://www.google.com/maps/@7.4478,125.8078,17z"></label>
 <label>Latitude<input id="lat" name="lat" inputmode="decimal" value="{{ v.lat if v.lat is not none else '' }}" placeholder="7.4478"></label>
 <label>Longitude<input id="lng" name="lng" inputmode="decimal" value="{{ v.lng if v.lng is not none else '' }}" placeholder="125.8078"></label>
 <button type="button" class="btn ghost" data-geo="fill">&#128205; Use my current location</button><button class="go">Save location</button></form>
@@ -1236,9 +1383,9 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p>
 <h2>Booking history</h2>{{ bk(bks, none) }}
 {% elif user.role=='owner' %}
-<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p><p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
+<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p>{% if v.lat is none %}<p class="mut">&#9888;&#65039; No location yet, so nearby players can't find this venue.</p>{% endif %}<p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
 <div class="panels"><div class="box panel"><h3>&#127967; Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
-<label>Opens (0-23)<input type="number" name="open_h" min="0" max="23" value="8" required></label><label>Closes (1-24)<input type="number" name="close_h" min="1" max="24" value="22" required></label><button class="go">Add venue</button></form></div>
+<label>Opens<select name="open_h">{% for h, t in HOURS_OPEN %}<option value="{{ h }}"{{ ' selected' if h == 8 }}>{{ t }}</option>{% endfor %}</select></label><label>Closes<select name="close_h">{% for h, t in HOURS_CLOSE %}<option value="{{ h }}"{{ ' selected' if h == 22 }}>{{ t }}</option>{% endfor %}</select></label><button class="go">Add venue</button></form><p class="mut" style="margin:.6rem 0 0">Open 24 hours? Choose <b>12:00 AM (midnight)</b> to open and <b>12:00 AM (midnight, end of day)</b> to close.</p></div>
 {% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
 <label>Name<input name="name" required maxlength="80"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label><label>Start date<input type="date" name="starts" min="{{ today }}" required></label>
 <label>Fee per team (PHP)<input name="fee" required inputmode="decimal"></label><label>Team limit<input type="number" name="max_teams" min="2" max="64" value="8" required></label><button class="go">Create liga</button></form></div>{% endif %}</div>
@@ -1270,7 +1417,7 @@ T["play_sport.html"] = """{% extends "base.html" %}{% block t %}Book {{ sport }}
 {% elif user.role!='captain' %}<p class="box">You are logged in as a <b>{{ user.role }}</b>. Only <b>Team Captain</b> accounts can book courts. Sign up with another email as a Team Captain.</p>{% endif %}
 <div class="tabs">{% for d in days %}<a class="{{ 'on' if d.iso==day }}" href="{{ url_for('play_sport', sport=sport, day=d.iso) }}">{{ d.label }}</a>{% endfor %}</div>
 <form class="row" method="get"><label>Other date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go sm">Go</button></form>
-{% for o in out %}<div class="box"><h2 style="margin-top:0">{{ o.v.name }}</h2><p class="mut">&#128205; {{ o.v.address }} &middot; open {{ hl(o.v.open_h) }} to {{ hl(o.v.close_h) }}</p>
+{% for o in out %}<div class="box"><h2 style="margin-top:0">{{ o.v.name }}</h2><p class="mut">&#128205; {{ o.v.address }} &middot; {{ hrs(o.v.open_h, o.v.close_h) }}</p>
 {% for k in o.courts %}<h3>{{ ICON[sport] }} {{ k.c.name }} <small>&middot; {{ k.c.rate|peso }}/hr &middot; deposit {{ ((k.c.rate*DEPOSIT+50)//100)|peso }}</small></h3>
 {% if k.slots %}{% for part, lo_h, hi_h in [('&#127749; Morning', 0, 12), ('&#9728;&#65039; Afternoon', 12, 17), ('&#127769; Evening', 17, 24)] %}
 {% set ps = k.slots|selectattr('hour', 'ge', lo_h)|selectattr('hour', 'lt', hi_h)|list %}{% if ps %}
@@ -1381,7 +1528,7 @@ T["profile.html"] = """{% extends "base.html" %}{% block t %}My profile{% endblo
 T["vc.html"] = """{% macro vcard(v, badge='') %}<a class="card" href="{{ url_for('venue', id=v.id) }}">
 <div class="vb sp-{{ (v.sports or 'Basketball').split(',')[0] }}">{% for s in (v.sports or '').split(',') if s %}<span>{{ ICON[s] }}</span>{% endfor %}{% if badge %}<em class="badge">{{ badge }}</em>{% endif %}</div>
 <h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p>
-{% if v.sports %}<p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hl(v.open_h) }} to {{ hl(v.close_h) }}</p>
+{% if v.sports %}<p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p>
 {% else %}<p class="mut">No courts listed yet</p>{% endif %}</a>{% endmacro %}
 {% macro pcard(u) %}<a class="card pcard" href="{{ url_for('person', id=u.id) }}">{{ av(u, 'md') }}<div><h3>{{ u.name }}</h3>
 <span class="chip role-{{ u.role }}">{{ 'Venue owner' if u.role == 'owner' else 'Team captain' if u.role == 'captain' else u.role|capitalize }}</span>
@@ -1399,6 +1546,8 @@ T["discover.html"] = """{% extends "base.html" %}{% from "vc.html" import vcard 
   <p id="geo-msg" class="hint" role="status"></p></div>
   <button type="button" class="btn big" data-geo="go">&#128205; Use my location</button></div>
 <p class="mut">Rather not share it? <a href="{{ url_for('search') }}">Search by barangay or venue name</a>.</p>
+<form class="row" method="get">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
+<label>Or choose your barangay<select name="brgy">{% for b in BARANGAYS %}<option>{{ b }}</option>{% endfor %}</select></label><button class="go sm">Show venues</button></form>
 {% else %}
 <div class="row"><span class="mut">Within</span>{% for k in (5, 10, 25, 50) %}<a class="chip {{ 'open' if k == rad else 'booked' }}" href="{{ url_for('discover', sport=sport, r=k, **keep) }}#near">{{ k }} km</a>{% endfor %}
   <button type="button" class="btn ghost sm" data-geo="go">&#8635; Update my location</button></div><p id="geo-msg" class="hint" role="status"></p>

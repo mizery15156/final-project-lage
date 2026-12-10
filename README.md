@@ -26,8 +26,23 @@ The page `/showcase` uses Google's `<model-viewer>` (loaded from ajax.googleapis
 Only that page gets a wider Content-Security-Policy; every other page stays strict.
 The model is about 48 MB (1.5 million triangles), so it is a dedicated page and not loaded on the home page.
 
+## Email verification code (sign-up)
+
+Signing up is two steps: the form, then a 6-digit code sent by email (valid 10 minutes, 5 tries, "send a new code" every 60 seconds).
+The account is only created after the code is correct.
+
+Set these environment variables so the email is really sent (example for Gmail with an App Password):
+
+    SMTP_HOST=smtp.gmail.com
+    SMTP_PORT=587
+    SMTP_USER=yourname@gmail.com
+    SMTP_PASS=your-16-letter-app-password
+    SMTP_FROM=PlayCourt <yourname@gmail.com>
+
+If `SMTP_HOST` is not set (local testing), the code is printed in the terminal where `python app.py` is running instead.
+
 ## Deploy on Render
 
 Build command: `pip install -r requirements.txt`
 Start command: `gunicorn app:app --workers 1 --threads 4`
-Environment: `SECRET_KEY`, `PLAYCOURT_DB=/var/data/playcourt.db` (with a persistent disk mounted at `/var/data`), `PLAYCOURT_ADMIN_PASSWORD`, `PLAYCOURT_HTTPS=1`.
+Environment: `SECRET_KEY`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `PLAYCOURT_DB=/var/data/playcourt.db` (with a persistent disk mounted at `/var/data`), `PLAYCOURT_ADMIN_PASSWORD`, `PLAYCOURT_HTTPS=1`.

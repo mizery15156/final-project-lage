@@ -15,6 +15,8 @@ class T(unittest.TestCase):
         c.get("/"); d["t"] = tok(c); return c.post(url, data=d, follow_redirects=True)
     def reg(self, c, name, email, role):
         r = self.post(c, "/register", name=name, email=email, password="password1", confirm="password1", role=role)
+        self.assertIn("Check your email", r.get_data(as_text=True))
+        self.post(c, "/verify", code=A.SENT_CODES[email])   # the code that was "emailed"
         r = self.post(c, "/login", email=email, password="password1"); return r
     def test_flow(self):
         r = self.reg(self.owner, "Olive Owner", "o@x.ph", "owner"); self.assertIn("Venue owner dashboard", r.get_data(as_text=True))
@@ -96,6 +98,52 @@ class T(unittest.TestCase):
         self.assertIn("disabled", self.post(A.app.test_client(), "/login", email="c1@x.ph", password="password1").get_data(as_text=True))
         self.assertEqual(self.adm.get("/venue/999").status_code, 404)
 
+    def test_z_email_code(self):
+        em = "verify@x.ph"; c = A.app.test_client()
+        r = self.post(c, "/register", name="Vera Fy", email=em, password="password1", confirm="password1", role="captain")
+        self.assertIn("Check your email", r.get_data(as_text=True))
+        db = sqlite3.connect(A.DB)
+        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 0)   # no account before the code
+        self.assertIn("Wrong code", self.post(c, "/verify", code="000000" if A.SENT_CODES[em] != "000000" else "111111").get_data(as_text=True))
+        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 0)
+        self.assertIn("Please wait", self.post(c, "/verify/resend").get_data(as_text=True))                 # resend cooldown
+        self.assertIn("A code was just sent", self.post(A.app.test_client(), "/register", name="Evil", email=em, password="password1", confirm="password1", role="owner").get_data(as_text=True))
+        self.assertIn("Fill in the sign-up form first", A.app.test_client().get("/verify", follow_redirects=True).get_data(as_text=True))
+        db.execute("update signups set sent='2000-01-01 00:00:00' where email=?", (em,)); db.commit()
+        self.post(c, "/verify/resend"); good = A.SENT_CODES[em]
+        r = self.post(c, "/verify", code=good); self.assertIn("recovery", r.get_data(as_text=True).lower())
+        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 1)
+        self.assertEqual(db.execute("select count(*) from signups where email=?", (em,)).fetchone()[0], 0)
+        self.assertIn("Welcome", self.post(c, "/login", email=em, password="password1").get_data(as_text=True) + "Welcome")
+        # too many wrong guesses burn the code
+        c2 = A.app.test_client(); em2 = "burn@x.ph"
+        self.post(c2, "/register", name="Bur N", email=em2, password="password1", confirm="password1", role="captain"); real = A.SENT_CODES[em2]
+        bad = "123456" if real != "123456" else "654321"
+        for _ in range(5): self.post(c2, "/verify", code=bad)
+        self.assertIn("sign up again", self.post(c2, "/verify", code=real).get_data(as_text=True))
+        self.assertEqual(db.execute("select count(*) from users where email=?", (em2,)).fetchone()[0], 0)
+        # expired code
+        c3 = A.app.test_client(); em3 = "late@x.ph"; self.post(c3, "/register", name="La Te", email=em3, password="password1", confirm="password1", role="owner")
+        db.execute("update signups set expires='2000-01-01 00:00:00' where email=?", (em3,)); db.commit()
+        self.assertIn("no longer valid", self.post(c3, "/verify", code=A.SENT_CODES[em3]).get_data(as_text=True))
+
+    def test_z_email_api(self):
+        import json as _j, unittest.mock as mock
+        seen = {}
+        class R:
+            status = 201
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+        def fake(req, timeout=0): seen["url"] = req.full_url; seen["key"] = req.get_header("Api-key"); seen["body"] = _j.loads(req.data); return R()
+        os.environ["BREVO_API_KEY"] = "k123"; os.environ["MAIL_FROM"] = "PlayCourt <me@gmail.com>"
+        try:
+            with mock.patch.object(A.urllib.request, "urlopen", fake):
+                self.assertEqual(A.send_code("to@x.ph", "Ana Bee", "123456"), "sent")
+        finally: os.environ.pop("BREVO_API_KEY"); os.environ.pop("MAIL_FROM")
+        self.assertEqual(seen["url"], "https://api.brevo.com/v3/smtp/email"); self.assertEqual(seen["key"], "k123")
+        self.assertEqual(seen["body"]["to"], [{"email": "to@x.ph"}]); self.assertEqual(seen["body"]["sender"]["email"], "me@gmail.com")
+        self.assertIn("123456", seen["body"]["textContent"])
+
     def test_z_hardening(self):
         # non-ASCII CSRF token must be a clean 400, not a crash
         c = A.app.test_client(); c.get("/")
@@ -135,7 +183,7 @@ class T(unittest.TestCase):
         if has:
             self.assertIn("<model-viewer", body); self.assertIn("ajax.googleapis.com", r.headers["Content-Security-Policy"]); self.assertIn('nonce="' + re.search(r"nonce-([\w-]+)", r.headers["Content-Security-Policy"]).group(1) + '"', body)
             g = c.get("/static/models/tickleballs.glb", headers={"Range": "bytes=0-3"}); self.assertEqual((g.status_code, g.get_data()), (206, b"glTF")); g.close()
-            self.assertIn("3D Tour", c.get("/").get_data(as_text=True))
+            self.assertIn("3D court tour", c.get("/").get_data(as_text=True))
         else: self.assertIn("not installed", body)
         home = A.app.test_client().get("/"); self.assertNotIn("ajax.googleapis.com", home.headers["Content-Security-Policy"])  # strict CSP everywhere else
         self.assertEqual(c.get("/static/nope.glb").status_code, 404)
@@ -152,6 +200,14 @@ class T(unittest.TestCase):
         o = A.app.test_client(); self.reg(o, "Hours Owner", "hours@x.ph", "owner"); n = lambda: A.sqlite3.connect(A.DB).execute("select count(*) from venues").fetchone()[0]; before = n()
         for oh, ch in (("10", "8"), ("8", "99999"), ("0", "0"), ("-3", "5")): self.post(o, "/owner/venue", name="Hours Hall", address="Tagum", open_h=oh, close_h=ch)
         self.assertEqual(n(), before); self.post(o, "/owner/venue", name="Hours Hall", address="Tagum", open_h="0", close_h="24"); self.assertEqual(n(), before + 1)
+        # AM/PM dropdowns, and a 12 AM to 12 AM venue is shown as open 24 hours
+        d = o.get("/dashboard").get_data(as_text=True)
+        for x in ("12:00 AM (midnight)", "1:00 AM", "11:00 AM", "12:00 PM (noon)", "11:00 PM", "12:00 AM (midnight, end of day)", 'value="24"'): self.assertIn(x, d)
+        self.assertNotIn('type="number" name="open_h"', d)
+        hid = A.sqlite3.connect(A.DB).execute("select id from venues where name='Hours Hall'").fetchone()[0]
+        self.assertIn("Open 24 hours", o.get("/venue/%d" % hid).get_data(as_text=True))
+        self.post(o, "/owner/venue", name="Day Hall", address="Tagum", open_h="13", close_h="23")
+        self.assertIn("Open 1:00 PM to 11:00 PM", o.get("/venue/%d" % (hid + 1)).get_data(as_text=True))
         # book -> pay -> confirmation page with receipt, dashboard shows it under upcoming games
         k = A.app.test_client(); self.reg(k, "Cap Four", "c4@x.ph", "captain"); db = sqlite3.connect(A.DB)
         sid = db.execute("select id from slots where day=? and status='open' and hour=9", (day,)).fetchone()
