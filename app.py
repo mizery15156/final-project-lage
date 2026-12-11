@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NU
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS signups(email TEXT PRIMARY KEY, name TEXT NOT NULL, pw TEXT NOT NULL, role TEXT NOT NULL,
   code TEXT NOT NULL, expires TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, sent TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, venue_id INTEGER NOT NULL REFERENCES venues(id),
+  user_id INTEGER NOT NULL REFERENCES users(id), stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
+  body TEXT, created TEXT NOT NULL, UNIQUE(venue_id,user_id));
+CREATE INDEX IF NOT EXISTS rv_venue ON reviews(venue_id);
 CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
 CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
 CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
@@ -99,6 +103,7 @@ def cents(x):
 def past(day, hour): return datetime.strptime(day, "%Y-%m-%d") + timedelta(hours=hour) <= local_now()
 def split_fee(dep):
     fee = int((Decimal(dep) * Decimal(str(FEE_PCT)) / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)); return fee, dep - fee
+RATING_SQL = "(SELECT ROUND(AVG(stars), 1) FROM reviews r WHERE r.venue_id=v.id) rating, (SELECT COUNT(*) FROM reviews r WHERE r.venue_id=v.id) nrev"
 
 # ---- account recovery helpers
 RESET_MIN = 60                                   # admin reset links work for 60 minutes, once
@@ -336,7 +341,7 @@ def home():
     find = request.args.get("q", "").strip()[:60]; mx = toint(request.args.get("max")); where, a = [], []
     if sport: where.append("c.sport=?"); a.append(sport)
     if find: where.append("(v.name LIKE ? OR v.address LIKE ?)"); a += ["%" + find + "%"] * 2   # name or barangay
-    vs = q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v JOIN courts c ON c.venue_id=v.id "
+    vs = q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low, " + RATING_SQL + " FROM venues v JOIN courts c ON c.venue_id=v.id "
            + ("WHERE " + " AND ".join(where) + " " if where else "") + "GROUP BY v.id "
            + ("HAVING MIN(c.rate)<=? " if mx and mx > 0 else "") + "ORDER BY v.name", *(a + ([mx * 100] if mx and mx > 0 else [])))
     lat, lng = tofloat(request.args.get("lat"), -90, 90), tofloat(request.args.get("lng"), -180, 180)
@@ -554,7 +559,7 @@ def venue_cards(sport=None, owner=None):
     where, a = [], []
     if sport: where.append("v.id IN (SELECT venue_id FROM courts WHERE sport=?)"); a.append(sport)
     if owner: where.append("v.owner_id=?"); a.append(owner)
-    return [dict(r) for r in q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v JOIN courts c ON c.venue_id=v.id "
+    return [dict(r) for r in q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low, " + RATING_SQL + " FROM venues v JOIN courts c ON c.venue_id=v.id "
                                 + ("WHERE " + " AND ".join(where) + " " if where else "") + "GROUP BY v.id ORDER BY v.name", *a)]
 
 @app.get("/avatar/<int:id>")
@@ -586,7 +591,7 @@ def search():
                      "WHERE u.role=? AND u.active=1 AND (u.name LIKE ?" + E + (" OR u.email LIKE ?" + E if adm else "") + ") ORDER BY u.name LIMIT 20",
                      *([role, p] + ([p] if adm else [])))
         res = {
-            "venues": q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low FROM venues v LEFT JOIN courts c ON c.venue_id=v.id "
+            "venues": q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low, " + RATING_SQL + " FROM venues v LEFT JOIN courts c ON c.venue_id=v.id "
                         "WHERE v.name LIKE ?" + E + " OR v.address LIKE ?" + E + " OR v.id IN (SELECT venue_id FROM courts WHERE sport LIKE ?" + E + ") "
                         "GROUP BY v.id ORDER BY v.name LIMIT 20", p, p, p),
             "courts": q("SELECT c.*, v.name vname, v.address FROM courts c JOIN venues v ON v.id=c.venue_id "
@@ -694,8 +699,9 @@ def venue(id):
     mine = bool(g.user and g.user["id"] == v["owner_id"])
     session["seen"] = ([id] + [i for i in session.get("seen", []) if i != id])[:6]   # "Recently viewed" in Discoveries
     owner = one("SELECT id, name, photo_v, active FROM users WHERE id=?", v["owner_id"])
+    rev = venue_reviews(id)
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts, owner=owner,
-                                                      photos=court_photos(id), MAX_PHOTOS=MAX_PHOTOS, grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **nav_days(d, lo, hi))
+                                                      photos=court_photos(id), MAX_PHOTOS=MAX_PHOTOS, grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **rev, **nav_days(d, lo, hi))
 
 @app.get("/showcase")
 def showcase():
@@ -880,6 +886,92 @@ def booked(ref):
             "LEFT JOIN slots s ON s.id=b.slot_id WHERE b.ref=? AND b.user_id=?", ref, g.user["id"]) or abort(404)
     if b["status"] != "paid": return redirect(url_for("pay", ref=ref))
     return render_template("booked.html", b=b)
+
+# ---- calendar file (.ics) for a confirmed court booking
+def ics_escape(s):
+    """Escape text for an .ics file: backslash, semicolon, comma and line breaks have special meaning there."""
+    s = str(s or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+    return s.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
+def ics_fold(line):
+    """An .ics line may hold at most 75 bytes; a longer one continues on the next line after one space."""
+    parts, cur = [], ""
+    for ch in line:
+        if len((cur + ch).encode()) > (74 if parts else 75): parts.append(cur); cur = ch
+        else: cur += ch
+    parts.append(cur)
+    return "\r\n ".join(parts)
+def make_ics(ref, label, venue, address, day, hour, stamp=None):
+    """One-hour calendar event for a court booking. The venue's local time is converted to UTC so it is right in any calendar."""
+    start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=TZ) + timedelta(hours=hour)
+    utc = lambda t: t.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//PlayCourt//Booking//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
+             "BEGIN:VEVENT", "UID:%s@playcourt" % ref, "DTSTAMP:" + utc(stamp or datetime.now(timezone.utc)),
+             "DTSTART:" + utc(start), "DTEND:" + utc(start + timedelta(hours=1)),
+             "SUMMARY:" + ics_escape(label), "LOCATION:" + ics_escape("%s, %s" % (venue, address)),
+             "DESCRIPTION:" + ics_escape("PlayCourt booking %s. Show this reference to the caretaker when you arrive." % ref),
+             "BEGIN:VALARM", "TRIGGER:-PT1H", "ACTION:DISPLAY", "DESCRIPTION:Your court booking starts in 1 hour", "END:VALARM",
+             "END:VEVENT", "END:VCALENDAR"]
+    return "\r\n".join(ics_fold(x) for x in lines) + "\r\n"
+
+@app.get("/booked/<ref>/calendar.ics")
+@need("captain")
+def booked_ics(ref):
+    """Download the confirmed booking as a calendar file (Google, Apple and Outlook calendars can all open it)."""
+    b = one("SELECT b.ref, b.label, b.status, v.name vname, v.address, s.day, s.hour FROM bookings b JOIN venues v ON v.id=b.venue_id "
+            "LEFT JOIN slots s ON s.id=b.slot_id WHERE b.ref=? AND b.user_id=?", ref, g.user["id"]) or abort(404)
+    if b["status"] != "paid" or not b["day"]: abort(404)   # only paid court bookings have a date and time
+    body = make_ics(b["ref"], b["label"], b["vname"], b["address"], b["day"], b["hour"])
+    return Response(body, mimetype="text/calendar", headers={"Content-Disposition": 'attachment; filename="playcourt-%s.ics"' % b["ref"]})
+
+# ---- venue reviews and star ratings
+REVIEW_MAX = 500
+def star_bar(n):
+    """Five-star text (filled and empty stars) for a rating like 4.3, rounded to the nearest whole star."""
+    k = max(0, min(5, int((n or 0) + 0.5)))
+    return "\u2605" * k + "\u2606" * (5 - k)
+app.add_template_filter(star_bar, "stars")
+def rating_of(vid):
+    """Average stars (one decimal) and number of reviews for a venue."""
+    r = one("SELECT COUNT(*) n, AVG(stars) avg FROM reviews WHERE venue_id=?", vid)
+    return {"n": r["n"], "avg": round(r["avg"], 1) if r["n"] else 0}
+def played_here(uid, vid):
+    """A captain may review a venue once a paid court booking there has started (so every review comes from a real booking)."""
+    rows = q("SELECT s.day, s.hour FROM bookings b JOIN slots s ON s.id=b.slot_id WHERE b.user_id=? AND b.venue_id=? AND b.kind='court' AND b.status='paid'", uid, vid)
+    return any(past(r["day"], r["hour"]) for r in rows)
+def venue_reviews(vid):
+    """Everything the venue page needs: average, latest reviews, and whether this visitor can write one."""
+    rows = q("SELECT r.id, r.user_id, r.stars, r.body, r.created, u.name FROM reviews r JOIN users u ON u.id=r.user_id WHERE r.venue_id=? ORDER BY r.id DESC LIMIT 30", vid)
+    cap = bool(g.user and g.user["role"] == "captain")
+    return dict(rating=rating_of(vid), reviews=rows, review_max=REVIEW_MAX, can_review=cap and played_here(g.user["id"], vid),
+                my_review=one("SELECT * FROM reviews WHERE venue_id=? AND user_id=?", vid, g.user["id"]) if cap else None)
+
+@app.post("/venue/<int:id>/review")
+@need("captain")
+def review_venue(id):
+    """Add or update the signed-in captain's review (one per venue)."""
+    v = one("SELECT id, name, owner_id FROM venues WHERE id=?", id) or abort(404)
+    stars = toint(request.form.get("stars")); body = request.form.get("body", "").strip()
+    if stars is None or not 1 <= stars <= 5: flash("Choose a rating from 1 to 5 stars.", "err")
+    elif len(body) > REVIEW_MAX: flash("Keep your comment under %d characters." % REVIEW_MAX, "err")
+    elif not played_here(g.user["id"], id): flash("You can review a venue after you have played there.", "err")
+    else:
+        with tx() as d:
+            if d.execute("UPDATE reviews SET stars=?, body=?, created=? WHERE venue_id=? AND user_id=?", (stars, body or None, now(), id, g.user["id"])).rowcount:
+                flash("Your review was updated.", "ok")
+            else:
+                d.execute("INSERT INTO reviews(venue_id,user_id,stars,body,created) VALUES(?,?,?,?,?)", (id, g.user["id"], stars, body or None, now()))
+                note(d, v["owner_id"], "New review for %s: %d out of 5 stars." % (v["name"], stars))   # only for a new review, not every edit
+                flash("Thanks! Your review was posted.", "ok")
+    return redirect(url_for("venue", id=id) + "#reviews")
+
+@app.post("/review/<int:id>/delete")
+@need()
+def delete_review(id):
+    """A reviewer can remove their own review; the admin can remove any review."""
+    r = one("SELECT * FROM reviews WHERE id=?", id) or abort(404)
+    if r["user_id"] != g.user["id"] and g.user["role"] != "admin": abort(403)
+    ex("DELETE FROM reviews WHERE id=?", id); flash("Review deleted.", "ok")
+    return redirect(url_for("venue", id=r["venue_id"]) + "#reviews")
 
 # ---------------------------------------------------------------- admin
 @app.post("/admin/user/<int:id>/toggle")
@@ -1084,6 +1176,8 @@ a.lrow:hover{border-color:var(--lime);transform:translateX(3px)}.lrow>span:nth-c
 .pcard{display:flex;gap:.9rem;align-items:flex-start}.pcard h3{margin:0 0 .3rem}.pcard p{margin:.4rem 0 0;font-size:.9rem}.pcard .chip{min-width:0}
 @media(max-width:760px){.hsearch{display:none}.show-sm{display:inline-grid}}
 @media(max-width:600px){.bigsearch{flex-direction:column}}
+.stars{color:#ffd666;letter-spacing:.06em;white-space:nowrap}.rate{margin:.3rem 0}.rate-sum{margin:.2rem 0 1rem;display:flex;flex-wrap:wrap;gap:.4rem .8rem;align-items:baseline}.rate-sum .stars{font-size:1.2rem}
+.rv{margin:.6rem 0}.rv-h{display:flex;flex-wrap:wrap;gap:.3rem .8rem;align-items:baseline}.rv-h a{font-weight:800;color:var(--ink);text-decoration:none}.rv-body{white-space:pre-line;overflow-wrap:anywhere;margin:.5rem 0 0;color:#dbe4fa}.rv form{margin:.5rem 0 0}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}"""
 
 T = {}
@@ -1195,7 +1289,7 @@ T["home.html"] = """{% extends "base.html" %}{% block c %}
   <button class="go">Search</button>{% if find or mx %}<a href="{{ url_for('home', sport=sport) }}#venues">Clear</a>{% endif %}
 </form>
 <p><button type="button" class="btn ghost sm" data-geo="go" data-hash="#venues">&#128205; Sort by nearest</button> <span id="geo-msg" class="hint" role="status"></span></p>
-<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3>{% if v.km is defined and v.km is not none %}<p class="price">{{ ('%.1f km away' % v.km) if v.km >= 1 else ('%d m away' % (v.km * 1000)) }}</p>{% endif %}<p class="mut">&#128205; {{ v.address }}</p><p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p></a>
+<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3>{% if v.km is defined and v.km is not none %}<p class="price">{{ ('%.1f km away' % v.km) if v.km >= 1 else ('%d m away' % (v.km * 1000)) }}</p>{% endif %}<p class="mut">&#128205; {{ v.address }}</p>{% if v.nrev %}<p class="rate"><span class="stars" role="img" aria-label="{{ v.rating }} out of 5 stars">{{ v.rating|stars }}</span> <b>{{ v.rating }}</b> <small>({{ v.nrev }})</small></p>{% endif %}<p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p></a>
 {% else %}<p class="mut">{{ 'No venues match your search. Try another barangay or a higher price.' if find or mx else 'No venues listed yet.' }}</p>{% endfor %}</div>
 <section class="owner-cta box">
   <div>
@@ -1289,6 +1383,7 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 <div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; {{ hrs(v.open_h, v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p>
 {% if owner and owner.active %}<p class="vowner"><a href="{{ url_for('person', id=owner.id) }}">{{ av(owner) }} Managed by {{ owner.name }}</a>
 {% if v.lat is not none %}<a href="https://www.google.com/maps/dir/?api=1&amp;destination={{ v.lat }},{{ v.lng }}" target="_blank" rel="noopener">&#129517; Directions</a>{% endif %}</p>{% endif %}</div>
+<p class="rate-sum">{% if rating.n %}<span class="stars" role="img" aria-label="{{ rating.avg }} out of 5 stars">{{ rating.avg|stars }}</span> <b>{{ rating.avg }}</b> <a href="#reviews">{{ rating.n }} review{{ '' if rating.n == 1 else 's' }}</a>{% else %}<a href="#reviews">No reviews yet</a>{% endif %}</p>
 <form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
 <label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
 {% if next %}<a class="btn ghost sm" href="?day={{ next }}">Next day &rarr;</a>{% endif %}</form>
@@ -1316,6 +1411,19 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 {% if mine and list|length < MAX_PHOTOS %}<form method="post" action="{{ url_for('add_photo', id=c.id) }}">{{ csrf() }}<input type="hidden" name="photo">
 <label class="btn ghost sm filebtn">Add a photo<input type="file" class="court-photo" accept="image/*"></label></form>{% endif %}{% endif %}{% endfor %}
 </div>{% endif %}
+<h2 id="reviews">&#11088; Reviews</h2>
+{% if rating.n %}<p class="rate-sum"><span class="stars" role="img" aria-label="{{ rating.avg }} out of 5 stars">{{ rating.avg|stars }}</span> <b>{{ rating.avg }}</b> <span class="mut">from {{ rating.n }} review{{ '' if rating.n == 1 else 's' }}</span></p>{% endif %}
+{% if can_review %}<div class="box panel"><h3>{{ 'Update your review' if my_review else 'Rate this venue' }}</h3>
+<form class="f" method="post" action="{{ url_for('review_venue', id=v.id) }}">{{ csrf() }}
+<label>Your rating<select name="stars" required>{% for n, word in [(5, 'Excellent'), (4, 'Good'), (3, 'Okay'), (2, 'Poor'), (1, 'Terrible')] %}<option value="{{ n }}"{{ ' selected' if my_review and my_review.stars == n }}>{{ n }} of 5 &middot; {{ word }}</option>{% endfor %}</select></label>
+<label>Comment <span class="hint">(optional, up to {{ review_max }} characters)</span><textarea name="body" maxlength="{{ review_max }}" rows="3" placeholder="How were the court, the lights and the staff?">{{ my_review.body if my_review and my_review.body else '' }}</textarea></label>
+<button class="go">{{ 'Update review' if my_review else 'Post review' }}</button></form></div>
+{% elif user and user.role == 'captain' %}<p class="box tip">&#128161; You can review this venue after you have played here. Book a court, then come back once your game has started.</p>
+{% elif not user %}<p class="box tip">&#128161; <a href="{{ url_for('login', next=request.full_path) }}">Log in</a> as a team captain who has played here to leave a review.</p>{% endif %}
+{% for r in reviews %}<div class="box rv"><div class="rv-h"><a href="{{ url_for('person', id=r.user_id) }}">{{ r.name }}</a><span class="stars" role="img" aria-label="{{ r.stars }} out of 5 stars">{{ r.stars|stars }}</span><small>{{ r.created[:10] }}</small></div>
+{% if r.body %}<p class="rv-body">{{ r.body }}</p>{% endif %}
+{% if user and (user.id == r.user_id or user.role == 'admin') %}<form method="post" action="{{ url_for('delete_review', id=r.id) }}">{{ csrf() }}<button class="btn warn sm">Delete review</button></form>{% endif %}</div>
+{% else %}<p class="mut">No reviews yet.</p>{% endfor %}
 {% if mine %}<div class="box panel">
 <h3>&#10133; Add a court</h3>
 <p class="mut">Each court gets its own column on the calendar above.</p>
@@ -1403,7 +1511,7 @@ T["booked.html"] = """{% extends "base.html" %}{% block t %}Booked{% endblock %}
     </dl>
     <small>Show this reference to the caretaker when you arrive. The deposit is non-refundable.</small>
   </div>
-  <p class="cta"><a class="btn" href="{{ url_for('dash') }}">Go to my dashboard</a><a class="btn ghost" href="{{ url_for('play') }}">Book another court</a></p>
+  <p class="cta"><a class="btn" href="{{ url_for('dash') }}">Go to my dashboard</a>{% if b.day %}<a class="btn ghost" href="{{ url_for('booked_ics', ref=b.ref) }}">&#128197; Add to calendar</a>{% endif %}<a class="btn ghost" href="{{ url_for('play') }}">Book another court</a></p>
 </section>{% endblock %}"""
 T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %}{% block c %}
 <p class="eyebrow"><i></i> Hi, {{ user.name.split()[0] }}</p>
@@ -1591,7 +1699,7 @@ T["profile.html"] = """{% extends "base.html" %}{% block t %}My profile{% endblo
 T["vc.html"] = """{% macro vcard(v, badge='') %}<a class="card" href="{{ url_for('venue', id=v.id) }}">
 <div class="vb sp-{{ (v.sports or 'Basketball').split(',')[0] }}">{% for s in (v.sports or '').split(',') if s %}<span>{{ ICON[s] }}</span>{% endfor %}{% if badge %}<em class="badge">{{ badge }}</em>{% endif %}</div>
 <h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p>
-{% if v.sports %}<p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p>
+{% if v.nrev %}<p class="rate"><span class="stars" role="img" aria-label="{{ v.rating }} out of 5 stars">{{ v.rating|stars }}</span> <b>{{ v.rating }}</b> <small>({{ v.nrev }})</small></p>{% endif %}{% if v.sports %}<p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p>
 {% else %}<p class="mut">No courts listed yet</p>{% endif %}</a>{% endmacro %}
 {% macro pcard(u) %}<a class="card pcard" href="{{ url_for('person', id=u.id) }}">{{ av(u, 'md') }}<div><h3>{{ u.name }}</h3>
 <span class="chip role-{{ u.role }}">{{ 'Venue owner' if u.role == 'owner' else 'Team captain' if u.role == 'captain' else u.role|capitalize }}</span>
