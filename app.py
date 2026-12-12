@@ -4,16 +4,19 @@ Run:  pip install flask   ->   python app.py [--demo]   ->   http://127.0.0.1:50
 Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD to choose it.
 Env: PLAYCOURT_DB, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
      PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
+Email (sign-up confirmation link + password reset link): MAIL_FROM, BREVO_API_KEY (or SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS),
+     PLAYCOURT_BASE_URL = your public address, e.g. https://playcourt.onrender.com (links in emails are built from it, never from the Host header).
 """
 import base64, hashlib, json, os, re, secrets, smtplib, sqlite3, ssl, sys, urllib.request
 from email.message import EmailMessage
+from urllib.parse import urlsplit
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
-from flask import Flask, g, request, session, redirect, url_for, flash, render_template, abort, Response
+from flask import Flask, g, request, session, redirect, url_for, flash, render_template, abort, Response, has_request_context
 from jinja2 import DictLoader
-from markupsafe import Markup
+from markupsafe import Markup, escape
 from werkzeug.security import generate_password_hash, check_password_hash
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,10 +61,9 @@ CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UN
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_slot ON bookings(slot_id)
   WHERE slot_id IS NOT NULL AND status IN('pending','paid');
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, msg TEXT NOT NULL, created TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-  token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS signups(email TEXT PRIMARY KEY, name TEXT NOT NULL, pw TEXT NOT NULL, role TEXT NOT NULL,
-  code TEXT NOT NULL, expires TEXT NOT NULL, tries INTEGER NOT NULL DEFAULT 0, sent TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS email_tokens(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+  kind TEXT NOT NULL CHECK(kind IN('verify','reset')), token TEXT NOT NULL UNIQUE, created TEXT NOT NULL, expires TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS et_user ON email_tokens(user_id, kind);
 CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, venue_id INTEGER NOT NULL REFERENCES venues(id),
   user_id INTEGER NOT NULL REFERENCES users(id), stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
   body TEXT, created TEXT NOT NULL, UNIQUE(venue_id,user_id));
@@ -106,7 +108,7 @@ def split_fee(dep):
 RATING_SQL = "(SELECT ROUND(AVG(stars), 1) FROM reviews r WHERE r.venue_id=v.id) rating, (SELECT COUNT(*) FROM reviews r WHERE r.venue_id=v.id) nrev"
 
 # ---- account recovery helpers
-RESET_MIN = 60                                   # admin reset links work for 60 minutes, once
+RESET_MIN = 60                                   # password reset links (emailed or made by the admin) work for 60 minutes, once
 CODE_ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # no 0/O or 1/I, easy to copy by hand
 def new_code():
     s = "".join(secrets.choice(CODE_ABC) for _ in range(12)); return "-".join((s[:4], s[4:8], s[8:]))
@@ -115,7 +117,7 @@ def tok_hash(t): return hashlib.sha256(str(t).encode()).hexdigest()   # reset to
 def initials(name):
     parts = [p for p in str(name or "").split() if p]
     return ((parts[0][0] + (parts[-1][0] if len(parts) > 1 else "")) if parts else "?").upper()
-UCOLS = "id,name,email,pw,role,active,phone,recovery,ver,bio,photo_v"   # every user column except the photo bytes
+UCOLS = "id,name,email,pw,role,active,phone,recovery,ver,bio,photo_v,verified"   # every user column except the photo bytes
 def km(a_lat, a_lng, b_lat, b_lng):
     """Great-circle distance in kilometres (haversine)."""
     from math import radians, sin, cos, asin, sqrt
@@ -255,7 +257,7 @@ def _sec(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
                       "Content-Security-Policy": csp(g.get("nonce", ""), request.endpoint == "showcase")})
     if request.endpoint == "avatar": return r   # photos carry their own cache header
-    if g.get("user") or request.endpoint in ("forgot", "reset", "recovery_code"):
+    if g.get("user") or request.endpoint in ("forgot", "reset", "recovery_code", "verify_link", "check_email", "resend"):
         r.headers["Cache-Control"] = "no-store"   # never cache logged-in or recovery pages
     return r
 @app.context_processor
@@ -284,55 +286,85 @@ for _c in (400, 403, 404, 405, 413, 500): app.register_error_handler(_c, _err)
 @app.errorhandler(sqlite3.OperationalError)
 def _busy(e): return render_template("err.html", code=503, name="Busy", msg=ERR[503]), 503
 
-# ---------------------------------------------------------------- email verification (sign-up code)
-VERIFY_MIN = 10      # minutes a sign-up code stays valid
-VERIFY_TRIES = 5     # wrong guesses allowed per code
-RESEND_SEC = 60      # seconds to wait before a new code can be sent
-SENT_CODES = {}      # only filled while TESTING, so unit tests can read the code
-def vhash(email, code): return hashlib.sha256((app.config["SECRET_KEY"] + email + str(code)).encode()).hexdigest()
-def new_vcode(): return "%06d" % secrets.randbelow(10 ** 6)
-def mask_email(e):
-    a, _, d = e.partition("@"); return a[:1] + "***@" + d
-def send_code(email, name, code):
-    """Email the 6-digit code. Uses BREVO_API_KEY + MAIL_FROM (HTTPS) if set, else SMTP_HOST (+ SMTP_USER, SMTP_PASS, SMTP_FROM, SMTP_PORT) in the environment.
-    Without SMTP_HOST the code is printed in the server console, which is only meant for local testing.
-    Returns "sent", "console" or None (sending failed)."""
-    if app.config.get("TESTING"): SENT_CODES[email] = code
-    subject = "Your PlayCourt verification code: %s" % code
-    text = ("Hi %s,\n\nYour PlayCourt verification code is:\n\n    %s\n\nIt expires in %d minutes. "
-            "If you did not try to sign up, you can ignore this email.\n\n- PlayCourt" % (name.split()[0], code, VERIFY_MIN))
-    if os.environ.get("BREVO_API_KEY"):   # HTTPS email API: works on hosts that block SMTP ports (e.g. Render free plan)
-        sender = os.environ.get("MAIL_FROM") or os.environ.get("SMTP_FROM") or ""
-        m = re.search(r"<([^>]+)>", sender); sender = (m.group(1) if m else sender).strip()
-        body = json.dumps({"sender": {"name": "PlayCourt", "email": sender}, "to": [{"email": email}], "subject": subject, "textContent": text}).encode()
-        req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=body, method="POST",
-                                     headers={"api-key": os.environ["BREVO_API_KEY"], "content-type": "application/json", "accept": "application/json"})
+# ---------------------------------------------------------------- email: confirmation + password reset links
+MAIL_FROM = os.environ.get("MAIL_FROM") or os.environ.get("SMTP_FROM") or ""   # a sender you verified in Brevo, e.g. noreply@yourdomain.ph
+BREVO_KEY = os.environ.get("BREVO_API_KEY", "")     # Brevo v3 API key. Uses HTTPS, so it works where SMTP ports are blocked (Render free plan)
+SMTP_HOST = os.environ.get("SMTP_HOST", "")         # or any SMTP server instead of Brevo's API
+try: SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
+except ValueError: SMTP_PORT = 587
+SMTP_USER, SMTP_PASS = os.environ.get("SMTP_USER", ""), os.environ.get("SMTP_PASS", "")
+BASE_URL = os.environ.get("PLAYCOURT_BASE_URL", "").strip().rstrip("/")   # public address; emailed links are built from this
+VERIFY_HOURS = 24    # a confirmation link works for 24 hours
+RESEND_SEC = 60      # one email per account per minute at most (stops mail-bombing)
+
+def site_url(path):
+    """Absolute link for an email. Built from PLAYCOURT_BASE_URL, never from the Host header (a forged Host would poison reset links).
+    Without it, only localhost is trusted (local testing). Returns None when no safe address is known."""
+    if BASE_URL: return BASE_URL + path
+    if has_request_context() and urlsplit(request.host_url).hostname in ("localhost", "127.0.0.1", "::1"):
+        return request.host_url.rstrip("/") + path
+    return None
+def mail_ready():
+    """True when emails can really be sent. When False, sign-up skips email confirmation (local testing) and the admin sees a warning."""
+    return bool(MAIL_FROM and (BREVO_KEY or SMTP_HOST) and site_url("/"))
+
+def send_mail(to, subject, text, html=None):
+    """Send one email via Brevo's HTTPS API (BREVO_API_KEY) or plain SMTP (SMTP_HOST). True if the service accepted it. Never raises."""
+    if BREVO_KEY:
+        m = re.search(r"<([^>]+)>", MAIL_FROM); sender = (m.group(1) if m else MAIL_FROM).strip()
+        body = {"sender": {"name": "PlayCourt", "email": sender}, "to": [{"email": to}], "subject": subject, "textContent": text}
+        if html: body["htmlContent"] = html
+        req = urllib.request.Request("https://api.brevo.com/v3/smtp/email", data=json.dumps(body).encode(), method="POST",
+                                     headers={"api-key": BREVO_KEY, "content-type": "application/json", "accept": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=12) as r: return "sent" if 200 <= r.status < 300 else None
+            with urllib.request.urlopen(req, timeout=12) as r: return 200 <= r.status < 300
+        except Exception as e:   # HTTPError carries Brevo's reason (unverified sender, blocked IP, inactive account...): print it so it can be fixed
+            why = e.read()[:300].decode("utf-8", "replace") if hasattr(e, "read") else ""
+            print("[PlayCourt] Brevo did not send the email:", e, why, flush=True); return False
+    if SMTP_HOST:
+        msg = EmailMessage(); msg["Subject"] = subject; msg["From"] = MAIL_FROM; msg["To"] = to
+        msg.set_content(text)
+        if html: msg.add_alternative(html, subtype="html")
+        try:
+            with (smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=12, context=ssl.create_default_context()) if SMTP_PORT == 465
+                  else smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=12)) as srv:
+                if SMTP_PORT != 465: srv.starttls(context=ssl.create_default_context())
+                if SMTP_USER: srv.login(SMTP_USER, SMTP_PASS)
+                srv.send_message(msg)
+            return True
         except Exception as e:
-            print("[PlayCourt] Could not send email:", getattr(e, "read", lambda: b"")()[:300] or e, flush=True); return None
-    host = os.environ.get("SMTP_HOST")
-    if not host:
-        if not app.config.get("TESTING"): print("\n  [PlayCourt] Email is not set up. Verification code for %s: %s\n" % (email, code), flush=True)
-        return "console"
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = os.environ.get("SMTP_FROM") or os.environ.get("SMTP_USER") or "no-reply@playcourt.ph"
-    msg["To"] = email
-    msg.set_content(text)
-    port = int(os.environ.get("SMTP_PORT", "587"))
-    try:
-        with (smtplib.SMTP_SSL(host, port, timeout=12, context=ssl.create_default_context()) if port == 465 else smtplib.SMTP(host, port, timeout=12)) as srv:
-            if port != 465: srv.starttls(context=ssl.create_default_context())
-            if os.environ.get("SMTP_USER"): srv.login(os.environ["SMTP_USER"], os.environ.get("SMTP_PASS", ""))
-            srv.send_message(msg)
-        return "sent"
-    except Exception as e:
-        print("[PlayCourt] Could not send email:", e, flush=True); return None
-def say_sent(how, email):
-    if how == "sent": flash("We sent a 6-digit code to %s." % mask_email(email), "ok")
-    elif how == "console": flash("Email is not set up on this server, so the code was printed in the server console (local testing).", "ok")
-    else: flash("We could not send the email. Check the address, then press Send a new code.", "err")
+            print("[PlayCourt] SMTP did not send the email:", e, flush=True); return False
+    print("[PlayCourt] Email is not set up: set MAIL_FROM and BREVO_API_KEY (or SMTP_HOST).", flush=True); return False
+
+def issue_token(d, uid, kind, minutes):
+    """New one-time link token for a user (call inside tx()). Only its hash is stored. Older links of that kind stop working."""
+    t = secrets.token_urlsafe(32)
+    d.execute("DELETE FROM email_tokens WHERE expires<? OR (user_id=? AND kind=?)", (now(), uid, kind))
+    d.execute("INSERT INTO email_tokens(user_id,kind,token,created,expires) VALUES(?,?,?,?,?)",
+              (uid, kind, tok_hash(t), now(), (local_now() + timedelta(minutes=minutes)).strftime(TS)))
+    return t
+def recently_mailed(uid):
+    c = one("SELECT MAX(created) c FROM email_tokens WHERE user_id=?", uid)["c"]
+    return bool(c and (local_now() - datetime.strptime(c, TS)).total_seconds() < RESEND_SEC)
+
+LINKS = {"verify": ("Confirm your PlayCourt email", "Welcome to PlayCourt! Press the button to confirm your email address and activate your account.",
+                    "Confirm my email", "/verify/", VERIFY_HOURS * 60, "%d hours" % VERIFY_HOURS, "If you did not sign up for PlayCourt, you can ignore this email."),
+         "reset": ("Reset your PlayCourt password", "We got a request to reset your PlayCourt password. Press the button to choose a new one.",
+                   "Choose a new password", "/reset/", RESET_MIN, "%d minutes" % RESET_MIN, "If you did not ask for this, ignore this email. Your password stays the same.")}
+def send_link(u, kind):
+    """Email the user a one-time 'verify' or 'reset' link. u needs id, name, email. Returns True if the mail service accepted it."""
+    subject, intro, button, path, minutes, life, ignore = LINKS[kind]
+    with tx() as d: t = issue_token(d, u["id"], kind, minutes)
+    link = site_url(path + t) or ""; first = (u["name"].split() or ["there"])[0]
+    text = "Hi %s,\n\n%s\n\n%s\n\nThis link works for %s. %s\n\n- PlayCourt" % (first, intro, link, life, ignore)
+    html = ('<div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:24px;color:#111"><h2 style="margin:0 0 12px">PlayCourt</h2>'
+            '<p>Hi %s,</p><p>%s</p><p style="margin:24px 0"><a href="%s" style="background:#c6ff3d;color:#0a1200;font-weight:bold;padding:12px 22px;'
+            'border-radius:10px;text-decoration:none;display:inline-block">%s</a></p>'
+            '<p style="font-size:13px;color:#555">Button not working? Copy this link into your browser:<br>%s</p>'
+            '<p style="font-size:13px;color:#555">This link works for %s. %s</p></div>') % (escape(first), intro, link, button, link, life, ignore)
+    ok = bool(send_mail(u["email"], subject, text, html))
+    if not ok: ex("DELETE FROM email_tokens WHERE user_id=? AND kind=?", u["id"], kind)   # so the person can try again right away
+    return ok
 
 # ---------------------------------------------------------------- public + auth
 @app.get("/")
@@ -363,57 +395,57 @@ def register():
                pw_err(pw, confirm) or
                ("Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None))
         if not err:
-            ex("DELETE FROM signups WHERE expires<?", now())
-            old = one("SELECT sent FROM signups WHERE email=?", email)
-            if one("SELECT 1 FROM users WHERE email=?", email): err = "That email is already registered."
-            elif old and (local_now() - datetime.strptime(old["sent"], TS)).total_seconds() < RESEND_SEC:
-                err = "A code was just sent to that email. Please wait a minute before trying again."
-            else:
-                code = new_vcode()
-                ex("INSERT OR REPLACE INTO signups(email,name,pw,role,code,expires,tries,sent) VALUES(?,?,?,?,?,?,0,?)", email, name,
-                   generate_password_hash(pw), role, vhash(email, code), (local_now() + timedelta(minutes=VERIFY_MIN)).strftime(TS), now())
-                session["vemail"] = email
-                say_sent(send_code(email, name, code), email); return redirect(url_for("verify"))
+            ready = mail_ready(); pw_hash = generate_password_hash(pw); uid = None
+            with tx() as d:
+                u = d.execute("SELECT id, verified FROM users WHERE email=?", (email,)).fetchone()
+                if u and u["verified"]: err = "That email is already registered."
+                elif u and ready and recently_mailed(u["id"]):
+                    err = "We just emailed a confirmation link to that address. Please wait a minute, then try again."
+                elif u:   # an unconfirmed leftover (abandoned, or someone else typed this address): the new sign-up takes it over, the old link dies
+                    d.execute("UPDATE users SET name=?, pw=?, role=?, verified=? WHERE id=?", (name, pw_hash, role, 0 if ready else 1, u["id"])); uid = u["id"]
+                else:
+                    uid = d.execute("INSERT INTO users(name,email,pw,role,verified) VALUES(?,?,?,?,?)", (name, email, pw_hash, role, 0 if ready else 1)).lastrowid
+            if uid:
+                if not ready:   # no email service on this server (local testing): skip confirmation so the app still works
+                    flash("Account created. Email is not set up on this server, so confirmation was skipped (local testing). You can log in now.", "ok")
+                    return redirect(url_for("login"))
+                session["vemail"] = email; session.pop("vfail", None)
+                if not send_link({"id": uid, "name": name, "email": email}, "verify"):
+                    session["vfail"] = 1
+                    flash("The confirmation email could not be sent. Check the address, then press Send a new link.", "err")
+                return redirect(url_for("check_email"))
         flash(err, "err")
     return render_template("register.html")
 
-@app.route("/verify", methods=["GET", "POST"])
-def verify():
-    """Step 2 of sign-up: the account is only created after the emailed code is typed correctly."""
-    email = session.get("vemail"); s = one("SELECT * FROM signups WHERE email=?", email) if email else None
-    if not s:
-        flash("Fill in the sign-up form first.", "err"); return redirect(url_for("register"))
-    if s["expires"] < now() or s["tries"] >= VERIFY_TRIES:
-        ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None)
-        flash("That code is no longer valid. Please sign up again.", "err"); return redirect(url_for("register"))
-    if request.method == "POST":
-        code = re.sub(r"\D", "", request.form.get("code", ""))[:6]
-        if len(code) == 6 and secrets.compare_digest(vhash(email, code), s["code"]):
-            rec = new_code()
-            try:
-                ex("INSERT INTO users(name,email,pw,role,recovery) VALUES(?,?,?,?,?)", s["name"], email, s["pw"], s["role"],
-                   generate_password_hash(norm_code(rec)))
-            except sqlite3.IntegrityError:
-                ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None)
-                flash("That email is already registered.", "err"); return redirect(url_for("login"))
-            ex("DELETE FROM signups WHERE email=?", email); session.pop("vemail", None); session["newcode"] = rec
-            flash("Email verified and account created. Save your recovery code, then log in.", "ok"); return redirect(url_for("recovery_code"))
-        ex("UPDATE signups SET tries=tries+1 WHERE email=?", email)
-        flash("Wrong code. %d %s left." % (max(VERIFY_TRIES - s["tries"] - 1, 0), "try" if VERIFY_TRIES - s["tries"] - 1 == 1 else "tries"), "err")
-    return render_template("verify.html", email=mask_email(email), minutes=VERIFY_MIN)
+@app.get("/check-email")
+def check_email():
+    """Shown after sign-up: tells the person to open the link we emailed."""
+    email = session.get("vemail")
+    if not email: return redirect(url_for("register"))
+    return render_template("check.html", email=email, hours=VERIFY_HOURS, failed=bool(session.pop("vfail", None)))
 
-@app.post("/verify/resend")
-def verify_resend():
-    email = session.get("vemail"); s = one("SELECT * FROM signups WHERE email=?", email) if email else None
-    if not s: return redirect(url_for("register"))
-    wait = RESEND_SEC - (local_now() - datetime.strptime(s["sent"], TS)).total_seconds()
-    if wait > 0: flash("Please wait %d more seconds before asking for a new code." % (int(wait) + 1), "err")
-    else:
-        code = new_vcode()
-        ex("UPDATE signups SET code=?, expires=?, tries=0, sent=? WHERE email=?", vhash(email, code),
-           (local_now() + timedelta(minutes=VERIFY_MIN)).strftime(TS), now(), email)
-        say_sent(send_code(email, s["name"], code), email)
-    return redirect(url_for("verify"))
+@app.route("/resend", methods=["GET", "POST"])
+def resend():
+    """Send a new confirmation link. The answer is the same for every address, so nobody can probe which emails have accounts."""
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120:
+            flash("Enter a valid email address.", "err"); return render_template("resend.html")
+        u = one("SELECT id, name, email, verified, active FROM users WHERE email=?", email)
+        if u and not u["verified"] and u["active"] and mail_ready() and not recently_mailed(u["id"]) and not send_link(u, "verify"):
+            session["vfail"] = 1
+        session["vemail"] = email
+        return redirect(url_for("check_email"))
+    return render_template("resend.html")
+
+@app.get("/verify/<token>")
+def verify_link(token):
+    """The link in the confirmation email. Opening it twice is harmless."""
+    r = one("SELECT user_id, expires FROM email_tokens WHERE kind='verify' AND token=?", tok_hash(token[:100]))
+    if not r or r["expires"] < now(): return render_template("verify_bad.html"), 400
+    ex("UPDATE users SET verified=1 WHERE id=?", r["user_id"])
+    flash("Email confirmed! You can log in now.", "ok")
+    return redirect(url_for("login"))
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -424,6 +456,8 @@ def login():
         u = one("SELECT * FROM users WHERE email=?", email)
         good = check_password_hash(u["pw"] if u else DUMMY_HASH, request.form.get("password", "")) and bool(u and u["active"])
         if len(tries) >= 5: flash("Too many attempts. Try again in 5 minutes.", "err")
+        elif good and not u["verified"]:
+            flash("Please confirm your email before logging in. Open the link we emailed you, or ask for a new one below.", "err")
         elif good:
             FAILS.pop(key, None); keep = session["t"]; session.clear(); session["t"] = keep
             session["uid"] = u["id"]; session["ver"] = u["ver"]; session.permanent = True
@@ -441,7 +475,7 @@ def finish_reset(d, uid, pw, how):
     """Set a new password, issue a new recovery code, kill old sessions and reset links. Runs inside tx()."""
     code = new_code()
     d.execute("UPDATE users SET pw=?, recovery=?, ver=ver+1 WHERE id=?", (generate_password_hash(pw), generate_password_hash(norm_code(code)), uid))
-    d.execute("UPDATE resets SET used=1 WHERE user_id=? AND used=0", (uid,))
+    d.execute("DELETE FROM email_tokens WHERE user_id=? AND kind='reset'", (uid,))
     note(d, uid, "Your password was reset %s. You were logged out on other devices and given a new recovery code." % how)
     return code
 
@@ -456,7 +490,14 @@ def recovery_code():
 def forgot():
     if g.user: return redirect(url_for("profile"))
     if request.method == "POST":
-        f = request.form; email = f.get("email", "").strip().lower(); pw = f.get("password", "")
+        f = request.form; email = f.get("email", "").strip().lower()
+        if f.get("mode") == "link":   # "email me a link": same answer for every address, so nobody can probe who has an account
+            u = one("SELECT id, name, email, verified, active FROM users WHERE email=?", email) if email else None
+            if u and u["active"] and mail_ready() and not recently_mailed(u["id"]):
+                send_link(u, "reset" if u["verified"] else "verify")   # an unconfirmed account gets a confirmation link instead
+            flash("If that email has a PlayCourt account, we sent a link to it. Check your inbox and spam folder.", "ok")
+            return render_template("forgot.html")
+        pw = f.get("password", "")
         key = ("recover", email, request.remote_addr); prune_fails()
         tries = [t for t in FAILS.get(key, []) if t > datetime.now() - timedelta(minutes=5)]
         err = pw_err(pw, f.get("confirm", ""))
@@ -472,21 +513,21 @@ def forgot():
                 flash("Password changed! Your old recovery code no longer works. Save this new one, then log in.", "ok")
                 return redirect(url_for("recovery_code"))
             FAILS[key] = tries + [datetime.now()]
-            flash("That email and recovery code do not match. Lost your code? Ask the PlayCourt admin for a reset link.", "err")
+            flash("That email and recovery code do not match. Lost your code? Use the email link above, or ask the PlayCourt admin for a reset link.", "err")
     return render_template("forgot.html")
 
 @app.route("/reset/<token>", methods=["GET", "POST"])
 def reset(token):
-    """One-time link the admin creates for someone who lost their recovery code."""
-    r = one("SELECT r.id, r.user_id, u.name, u.email FROM resets r JOIN users u ON u.id=r.user_id "
-            "WHERE r.token=? AND r.used=0 AND r.expires>? AND u.active=1", tok_hash(token[:100]), now())
+    """One-time link: emailed to the person, or made by the admin for someone who cannot get email."""
+    r = one("SELECT t.id, t.user_id, u.name, u.email FROM email_tokens t JOIN users u ON u.id=t.user_id "
+            "WHERE t.kind='reset' AND t.token=? AND t.expires>? AND u.active=1", tok_hash(token[:100]), now())
     if r and request.method == "POST":
         pw = request.form.get("password", ""); err = pw_err(pw, request.form.get("confirm", ""))
         if err: flash(err, "err")
         else:
             with tx() as d:
-                if d.execute("UPDATE resets SET used=1 WHERE id=? AND used=0", (r["id"],)).rowcount != 1: abort(400)
-                session["newcode"] = finish_reset(d, r["user_id"], pw, "with a link from the admin")
+                if d.execute("DELETE FROM email_tokens WHERE id=?", (r["id"],)).rowcount != 1: abort(400)
+                session["newcode"] = finish_reset(d, r["user_id"], pw, "with a reset link")
             session.pop("uid", None)
             flash("Password changed! Save your new recovery code, then log in.", "ok")
             return redirect(url_for("recovery_code"))
@@ -674,7 +715,7 @@ def dash():
         x["tot"] = one("SELECT COUNT(*) n, COALESCE(SUM(deposit),0) gross, COALESCE(SUM(fee),0) fee, "
                        "COALESCE(SUM(CASE WHEN payout_at IS NULL THEN deposit-fee END),0) due, "
                        "COALESCE(SUM(CASE WHEN payout_at IS NOT NULL THEN deposit-fee END),0) sent FROM bookings WHERE status='paid'")
-        x["users"] = q("SELECT " + UCOLS + " FROM users ORDER BY role, name"); x["resetlink"] = session.pop("resetlink", None)
+        x["users"] = q("SELECT " + UCOLS + " FROM users ORDER BY role, name"); x["resetlink"] = session.pop("resetlink", None); x["mail_ok"] = mail_ready()
         x["bks"] = q("SELECT b.*, o.name oname FROM bookings b JOIN users o ON o.id=b.owner_id WHERE b.status='paid' ORDER BY b.id DESC")
     return render_template("dash.html", notes=notes, **x)
 
@@ -1057,17 +1098,22 @@ def toggle_user(id):
     else: ex("UPDATE users SET active=1-active WHERE id=?", id); flash("Account updated.", "ok")
     return redirect(url_for("dash"))
 
+@app.post("/admin/user/<int:id>/verify")
+@need("admin")
+def admin_verify(id):
+    """Confirm someone's email by hand (for example when email is not set up yet)."""
+    one("SELECT 1 FROM users WHERE id=?", id) or abort(404)
+    ex("UPDATE users SET verified=1 WHERE id=?", id); ex("DELETE FROM email_tokens WHERE user_id=? AND kind='verify'", id)
+    flash("Email marked as confirmed. They can log in now.", "ok")
+    return redirect(url_for("dash") + "#users")
+
 @app.post("/admin/user/<int:id>/reset")
 @need("admin")
 def admin_reset(id):
     """Creates a one-time password reset link for a user who lost their recovery code."""
     u = one("SELECT * FROM users WHERE id=?", id) or abort(404)
     if u["role"] == "admin": flash("Administrators change their password from their own profile.", "err"); return redirect(url_for("dash"))
-    t = secrets.token_urlsafe(24)
-    with tx() as d:
-        d.execute("UPDATE resets SET used=1 WHERE user_id=? AND used=0", (id,))
-        d.execute("INSERT INTO resets(user_id,token,expires) VALUES(?,?,?)",
-                  (id, tok_hash(t), (local_now() + timedelta(minutes=RESET_MIN)).strftime(TS)))
+    with tx() as d: t = issue_token(d, id, "reset", RESET_MIN)
     link = url_for("reset", token=t, _external=True)
     if os.environ.get("PLAYCOURT_HTTPS") == "1": link = link.replace("http://", "https://", 1)
     session["resetlink"] = {"name": u["name"], "email": u["email"], "url": link}
@@ -1415,6 +1461,7 @@ T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock
       <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
       <label>Password<span class="pw"><input type="password" name="password" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="At least 8 characters"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
       <label>Confirm password<span class="pw"><input type="password" name="confirm" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="Type it again"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <p class="hint">We will email you a link to confirm your address before you can log in.</p>
       <p class="terms">By signing up you agree that reservation deposits are non-refundable
         and that your details are handled under the Data Privacy Act of 2012.</p>
       <button class="go">Sign up</button>
@@ -1423,19 +1470,40 @@ T["register.html"] = """{% extends "base.html" %}{% block t %}Sign up{% endblock
   </div>
   {% include "auth_side.html" %}
 </div>{% endblock %}"""
-T["verify.html"] = """{% extends "base.html" %}{% block t %}Verify email{% endblock %}{% block c %}
+T["check.html"] = """{% extends "base.html" %}{% block t %}Check your email{% endblock %}{% block c %}
 <div class="auth">
   <div class="auth-main">
     <h1>Check your email</h1>
-    <p class="mut">Enter the 6-digit code we sent to <b>{{ email }}</b>. It expires in {{ minutes }} minutes.</p>
+    {% if failed %}<p class="mut">We could not send the confirmation email to <b>{{ email }}</b> just now. Check that the address is right, then press <b>Send a new link</b>.</p>
+    {% else %}<p class="mut">A confirmation link is on its way to <b>{{ email }}</b>. Open it to activate your account. The link works for {{ hours }} hours.</p>{% endif %}
+    <p class="mut">Nothing yet? Look in your spam or promotions folder.</p>
+    <form method="post" action="{{ url_for('resend') }}">{{ csrf() }}<input type="hidden" name="email" value="{{ email }}"><button class="btn ghost sm">Send a new link</button></form>
+    <p class="mut" style="margin-top:1rem"><a href="{{ url_for('register') }}">Use a different email</a> &middot; <a href="{{ url_for('login') }}">Back to log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}"""
+T["verify_bad.html"] = """{% extends "base.html" %}{% block t %}Link expired{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Link expired</h1>
+    <p class="mut">This confirmation link is not valid any more. It may be too old, or a newer link was sent. Enter your email and we will send a new one.</p>
+    <form class="f" method="post" action="{{ url_for('resend') }}">{{ csrf() }}
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <button class="go">Send a new link</button>
+    </form>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}"""
+T["resend.html"] = """{% extends "base.html" %}{% block t %}Resend confirmation{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Resend the confirmation email</h1>
+    <p class="mut">Enter the email you signed up with and we will send a fresh link. Older links stop working.</p>
     <form class="f" method="post">{{ csrf() }}
-      <label>Verification code<input name="code" required inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" autofocus placeholder="000000" style="font-size:1.9rem;letter-spacing:.5em;text-align:center;font-weight:800"></label>
-      <button class="go">Verify and create account</button>
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <button class="go">Send a new link</button>
     </form>
-    <form method="post" action="{{ url_for('verify_resend') }}" style="margin-top:1rem">{{ csrf() }}
-      <p class="mut">Did not get it? Check your spam folder, or <button class="btn ghost sm">Send a new code</button></p>
-    </form>
-    <p class="mut"><a href="{{ url_for('register') }}">Use a different email</a></p>
+    <p class="mut"><a href="{{ url_for('login') }}">&larr; Back to log in</a></p>
   </div>
   {% include "auth_side.html" %}
 </div>{% endblock %}"""
@@ -1447,7 +1515,7 @@ T["login.html"] = """{% extends "base.html" %}{% block t %}Log in{% endblock %}{
     <form class="f" method="post">{{ csrf() }}
       <label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@email.com"></label>
       <label>Password<span class="pw"><input type="password" name="password" required autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
-      <p class="formlinks"><span></span><a href="{{ url_for('forgot') }}">Forgot password?</a></p>
+      <p class="formlinks"><a href="{{ url_for('resend') }}">Resend confirmation email</a><a href="{{ url_for('forgot') }}">Forgot password?</a></p>
       <button class="go">Log in</button>
     </form>
     <p class="mut">No account? <a href="{{ url_for('register') }}">Sign up</a></p>
@@ -1668,12 +1736,14 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 <div class="box stat"><small>Owner payouts due</small><b>{{ tot.due|peso }}</b></div><div class="box stat"><small>Payouts released</small><b>{{ tot.sent|peso }}</b></div></div>
 <h2>Income per venue</h2>{{ report() }}{{ incm(inc) }}<h2>Platform income per month</h2>{{ monm(mon) }}<h2>Payouts</h2>{{ bk(bks, 'Owner') }}
 <h2 id="users">User accounts</h2>
+{% if not mail_ok %}<p class="fl warnfl">&#9993;&#65039; Email is not set up on this server, so new accounts skip email confirmation. Set MAIL_FROM, BREVO_API_KEY (or SMTP_HOST) and PLAYCOURT_BASE_URL (your site's https address).</p>{% endif %}
 {% if resetlink %}<div class="box tip"><h3>&#128273; Reset link for {{ resetlink.name }}</h3>
   <p class="mut">Send this to {{ resetlink.email }}. It works once and expires in 60 minutes. Only share it with the account owner.</p>
   <div class="copyrow"><input readonly value="{{ resetlink.url }}" aria-label="Reset link"><button type="button" class="go sm" data-copy="{{ resetlink.url }}">Copy</button></div></div>{% endif %}
 <div class="scroll"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr>{% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td><span class="chip role-{{ u.role }}">{{ u.role|capitalize }}</span></td>
-<td><span class="chip {{ 'paid' if u.active else 'closed' }}">{{ 'Active' if u.active else 'Disabled' }}</span></td>
+<td><span class="chip {{ 'paid' if u.active else 'closed' }}">{{ 'Active' if u.active else 'Disabled' }}</span>{% if not u.verified %} <span class="chip pending">Unconfirmed</span>{% endif %}</td>
 <td>{% if u.role!='admin' %}<div class="acts"><form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>
+{% if not u.verified %}<form method="post" action="{{ url_for('admin_verify', id=u.id) }}">{{ csrf() }}<button class="btn ghost sm" title="Mark this email as confirmed">Confirm email</button></form>{% endif %}
 <form method="post" action="{{ url_for('admin_reset', id=u.id) }}">{{ csrf() }}<button class="btn ghost sm" title="Create a one-time password reset link">Reset link</button></form></div>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}"""
 T["play.html"] = """{% extends "base.html" %}{% block t %}Book a court{% endblock %}{% block c %}
 {% with step=1 %}{% include "steps.html" %}{% endwith %}
@@ -1714,15 +1784,20 @@ T["forgot.html"] = """{% extends "base.html" %}{% block t %}Forgot password{% en
 <div class="auth">
   <div class="auth-main">
     <h1>Forgot your password?</h1>
-    <p class="mut">Enter your email and the recovery code you saved when you signed up, then choose a new password.</p>
-    <form class="f" method="post">{{ csrf() }}
+    <p class="mut">We can email you a link to choose a new one.</p>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="mode" value="link">
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <button class="go">Email me a reset link</button>
+    </form>
+    <details class="teams" style="margin-top:1rem"><summary>Use my recovery code instead</summary>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="mode" value="code">
       <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
       <label>Recovery code<input name="code" required maxlength="30" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" style="text-transform:uppercase;letter-spacing:.1em"></label>
       {% include "pwfields.html" %}
       <button class="go">Reset password</button>
-    </form>
-    <div class="box tip"><b>Lost your recovery code too?</b> Ask the PlayCourt admin to send you a one-time reset link.
-      After you log in, you can make a new code from <b>My profile</b>.</div>
+    </form></details>
+    <div class="box tip"><b>No email and no recovery code?</b> Ask the PlayCourt admin to send you a one-time reset link.
+      After you log in, you can make a recovery code from <b>My profile</b>.</div>
     <p class="mut"><a href="{{ url_for('login') }}">&larr; Back to log in</a></p>
   </div>
   {% include "auth_side.html" %}
@@ -1880,7 +1955,7 @@ app.jinja_loader = DictLoader(T)
 # ---------------------------------------------------------------- bootstrap
 def init(demo=False):
     c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL"); c.executescript(SCHEMA)
-    for tbl, cols in (("users", (("phone", "TEXT"), ("recovery", "TEXT"), ("ver", "INTEGER NOT NULL DEFAULT 0"),
+    for tbl, cols in (("users", (("phone", "TEXT"), ("recovery", "TEXT"), ("ver", "INTEGER NOT NULL DEFAULT 0"), ("verified", "INTEGER NOT NULL DEFAULT 1"),   # existing accounts count as confirmed
                                  ("bio", "TEXT"), ("photo", "BLOB"), ("photo_v", "INTEGER NOT NULL DEFAULT 0"))),
                       ("venues", (("lat", "REAL"), ("lng", "REAL")))):
         have = {r[1] for r in c.execute("PRAGMA table_info(%s)" % tbl)}   # upgrade databases made before these columns existed
@@ -1903,6 +1978,8 @@ def init(demo=False):
     c.commit(); c.close()
 
 init(demo="--demo" in sys.argv)
+if (BREVO_KEY or SMTP_HOST) and not (MAIL_FROM and BASE_URL):
+    print("\n  [PlayCourt] Email needs MAIL_FROM and PLAYCOURT_BASE_URL too (your public https address). Until they are set, new accounts skip email confirmation anywhere except localhost.\n")
 
 if __name__ == "__main__":
     app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")), debug=False)
