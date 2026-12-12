@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NU
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS email_tokens(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, venue_id INTEGER NOT NULL REFERENCES venues(id),
+  user_id INTEGER NOT NULL REFERENCES users(id), stars INTEGER NOT NULL, body TEXT, created TEXT NOT NULL, UNIQUE(venue_id, user_id));
 CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
 CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
 CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
@@ -705,7 +707,7 @@ def venue(id):
     session["seen"] = ([id] + [i for i in session.get("seen", []) if i != id])[:6]   # "Recently viewed" in Discoveries
     owner = one("SELECT id, name, photo_v, active FROM users WHERE id=?", v["owner_id"])
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts, owner=owner,
-                           nh=get_hours(), grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **rev, **nav_days(d, lo, hi))
+                           nh=get_hours(), grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **venue_reviews(id), **nav_days(d, lo, hi))
 
 @app.get("/showcase")
 def showcase():
