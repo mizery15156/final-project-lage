@@ -53,9 +53,6 @@ CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UN
   CHECK(status IN('pending','paid','failed','expired')), created TEXT NOT NULL, paid_at TEXT, payout_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_slot ON bookings(slot_id)
   WHERE slot_id IS NOT NULL AND status IN('pending','paid');
-CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, venue_id INTEGER NOT NULL REFERENCES venues(id),
-  user_id INTEGER NOT NULL REFERENCES users(id), stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
-  body TEXT, created TEXT NOT NULL, UNIQUE(venue_id, user_id));
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, msg TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
@@ -319,12 +316,8 @@ def _sec(r):
     return r
 @app.context_processor
 def _ctx():
-    return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()),
-                MAIL_ON=mail_ready(), VERIFY_HOURS=VERIFY_HOURS, MAX_HOURS=MAX_HOURS,
-                csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE,
-                initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON,
-                DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
+    return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), MAIL_ON=mail_ready(), VERIFY_HOURS=VERIFY_HOURS, csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
+                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE, initials=initials, av=avatar_tag, SPORTS=SPORTS, MAX_HOURS=MAX_HOURS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
 def need(*roles):
@@ -712,8 +705,7 @@ def venue(id):
     session["seen"] = ([id] + [i for i in session.get("seen", []) if i != id])[:6]   # "Recently viewed" in Discoveries
     owner = one("SELECT id, name, photo_v, active FROM users WHERE id=?", v["owner_id"])
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts, owner=owner,
-                           nh=get_hours(), grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine,
-                           **venue_reviews(id), **nav_days(d, lo, hi))
+                           nh=get_hours(), grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **rev, **nav_days(d, lo, hi))
 
 @app.get("/showcase")
 def showcase():
