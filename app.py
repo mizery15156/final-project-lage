@@ -53,14 +53,14 @@ CREATE TABLE IF NOT EXISTS bookings(id INTEGER PRIMARY KEY, ref TEXT NOT NULL UN
   CHECK(status IN('pending','paid','failed','expired')), created TEXT NOT NULL, paid_at TEXT, payout_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_slot ON bookings(slot_id)
   WHERE slot_id IS NOT NULL AND status IN('pending','paid');
+CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, venue_id INTEGER NOT NULL REFERENCES venues(id),
+  user_id INTEGER NOT NULL REFERENCES users(id), stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
+  body TEXT, created TEXT NOT NULL, UNIQUE(venue_id, user_id));
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, msg TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS email_tokens(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, venue_id INTEGER NOT NULL REFERENCES venues(id),
-  user_id INTEGER NOT NULL REFERENCES users(id), stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
-  body TEXT, created TEXT NOT NULL, UNIQUE(venue_id, user_id));
 CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
 CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
 CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
@@ -893,7 +893,7 @@ def make_ics(ref, label, venue, address, day, hour, stamp=None, hours=1):
     utc = lambda t: t.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//PlayCourt//Booking//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
              "BEGIN:VEVENT", "UID:%s@playcourt" % ref, "DTSTAMP:" + utc(stamp or datetime.now(timezone.utc)),
-             "DTSTART:" + utc(start), "DTEND:" + utc(start + timedelta(hours=hours)),
+             "DTSTART:" + utc(start), "DTEND:" + utc(start + timedelta(hours=HOURS_CLOSE)),
              "SUMMARY:" + ics_escape(label), "LOCATION:" + ics_escape("%s, %s" % (venue, address)),
              "DESCRIPTION:" + ics_escape("PlayCourt booking %s. Show this reference to the caretaker when you arrive." % ref),
              "BEGIN:VALARM", "TRIGGER:-PT1H", "ACTION:DISPLAY", "DESCRIPTION:Your court booking starts in 1 hour", "END:VALARM",
