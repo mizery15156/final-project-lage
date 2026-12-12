@@ -810,6 +810,81 @@ def add_liga():
         flash("Liga created.", "ok")
     return redirect(url_for("dash"))
 
+# ---- owner: edit and delete
+@app.post("/owner/venue/<int:id>/edit")
+@need("owner")
+def edit_venue(id):
+    v = own_venue(id); f = request.form; name, addr = f.get("name", "").strip(), f.get("address", "").strip()
+    o, cl = toint(f.get("open_h")), toint(f.get("close_h"))
+    if not (2 <= len(name) <= 80 and 3 <= len(addr) <= 160): flash("Enter a venue name and address.", "err")
+    elif o is None or cl is None or not (0 <= o < cl <= 24): flash("Opening hour must be before closing hour (0-24).", "err")
+    elif one("SELECT COUNT(*) FROM bookings b JOIN slots s ON s.id=b.slot_id JOIN courts c ON c.id=s.court_id "
+             "WHERE c.venue_id=? AND b.status IN('pending','paid') AND s.day>=? AND (s.hour<? OR s.hour>=?)",
+             id, today().isoformat(), o, cl)[0]:
+        flash("Some upcoming bookings fall outside those hours. Move or finish them first, or keep the hours wider.", "err")
+    else:
+        ex("UPDATE venues SET name=?, address=?, open_h=?, close_h=? WHERE id=?", name, addr, o, cl, id); flash("Venue updated.", "ok")
+    return redirect(url_for("venue", id=id))
+
+@app.post("/owner/court/<int:id>/edit")
+@need("owner")
+def edit_court(id):
+    c = one("SELECT * FROM courts WHERE id=?", id) or abort(404); own_venue(c["venue_id"])
+    name = request.form.get("name", "").strip(); r = cents(request.form.get("rate")); sport = request.form.get("sport")
+    if not 1 <= len(name) <= 40 or sport not in SPORTS or r is None: flash("Check the court name, sport and hourly rate (P1-P100,000).", "err")
+    else:
+        ex("UPDATE courts SET name=?, sport=?, rate=? WHERE id=?", name, sport, r, id)
+        flash("Court updated. New rate applies to future bookings only.", "ok")
+    return redirect(url_for("venue", id=c["venue_id"]))
+
+@app.post("/owner/court/<int:id>/delete")
+@need("owner")
+def delete_court(id):
+    c = one("SELECT * FROM courts WHERE id=?", id) or abort(404); own_venue(c["venue_id"])
+    back = redirect(url_for("venue", id=c["venue_id"]))
+    if request.form.get("confirm") != "1": flash("Tick the box to confirm the delete.", "err"); return back
+    with tx() as d:
+        if d.execute("SELECT COUNT(*) FROM bookings b JOIN slots s ON s.id=b.slot_id WHERE s.court_id=? AND b.status IN('pending','paid')", (id,)).fetchone()[0]:
+            flash("This court has paid or pending bookings (kept for your income reports), so it cannot be deleted. Close its slots instead.", "err")
+            return back
+        files = [r["file"] for r in d.execute("SELECT file FROM court_photos WHERE court_id=?", (id,)).fetchall()]
+        d.execute("DELETE FROM bookings WHERE slot_id IN (SELECT id FROM slots WHERE court_id=?)", (id,))   # failed/expired holds only
+        d.execute("DELETE FROM slots WHERE court_id=?", (id,))
+        d.execute("DELETE FROM court_photos WHERE court_id=?", (id,))
+        d.execute("DELETE FROM courts WHERE id=?", (id,))
+    for fn in files:
+        try: os.remove(photo_path(fn))
+        except FileNotFoundError: pass
+    flash("Court deleted.", "ok")
+    return back
+
+@app.post("/owner/liga/<int:id>/edit")
+@need("owner")
+def edit_liga(id):
+    l = one("SELECT * FROM ligas WHERE id=? AND owner_id=?", id, g.user["id"]) or abort(403)
+    f = request.form; name = f.get("name", "").strip(); fee, m = cents(f.get("fee")), toint(f.get("max_teams")); st = f.get("starts", "")
+    taken = one("SELECT COUNT(*) FROM bookings WHERE liga_id=? AND status IN('pending','paid')", id)[0]
+    try: ok_date = st == l["starts"] or datetime.strptime(st, "%Y-%m-%d").date() >= today()
+    except ValueError: ok_date = False
+    if not (2 <= len(name) <= 80 and fee and m and 2 <= m <= 64 and ok_date): flash("Check the liga name, start date, fee and team limit (2-64).", "err")
+    elif m < taken: flash("%d teams are already registered, so the limit cannot go below that." % taken, "err")
+    elif taken and fee != l["fee"]: flash("The fee cannot change after teams have registered.", "err")
+    else:
+        ex("UPDATE ligas SET name=?, starts=?, fee=?, max_teams=? WHERE id=?", name, st, fee, m, id); flash("Liga updated.", "ok")
+    return redirect(url_for("dash"))
+
+@app.post("/owner/liga/<int:id>/delete")
+@need("owner")
+def delete_liga(id):
+    one("SELECT 1 FROM ligas WHERE id=? AND owner_id=?", id, g.user["id"]) or abort(403)
+    if request.form.get("confirm") != "1": flash("Tick the box to confirm the delete.", "err"); return redirect(url_for("dash"))
+    with tx() as d:
+        if d.execute("SELECT COUNT(*) FROM bookings WHERE liga_id=? AND status IN('pending','paid')", (id,)).fetchone()[0]:
+            flash("Teams have registered or are paying, so this liga cannot be deleted.", "err")
+        else:
+            d.execute("DELETE FROM bookings WHERE liga_id=?", (id,)); d.execute("DELETE FROM ligas WHERE id=?", (id,)); flash("Liga deleted.", "ok")
+    return redirect(url_for("dash"))
+
 # ---------------------------------------------------------------- booking (Fig. 2) and payment (Fig. 3)
 def new_ref(): return "PC-" + secrets.token_hex(4).upper()
 def holds(d): return d.execute("SELECT COUNT(*) FROM bookings WHERE user_id=? AND status='pending'", (g.user["id"],)).fetchone()[0]
@@ -1424,6 +1499,22 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 {% if r.body %}<p class="rv-body">{{ r.body }}</p>{% endif %}
 {% if user and (user.id == r.user_id or user.role == 'admin') %}<form method="post" action="{{ url_for('delete_review', id=r.id) }}">{{ csrf() }}<button class="btn warn sm">Delete review</button></form>{% endif %}</div>
 {% else %}<p class="mut">No reviews yet.</p>{% endfor %}
+{% if mine %}<div class="box panel"><h3>&#9999;&#65039; Edit venue and courts</h3>
+<form class="inl" method="post" action="{{ url_for('edit_venue', id=v.id) }}">{{ csrf() }}
+<label>Venue name<input name="name" required maxlength="80" value="{{ v.name }}"></label>
+<label>Address<input name="address" required maxlength="160" value="{{ v.address }}"></label>
+<label>Opens<select name="open_h">{% for h, t in HOURS_OPEN %}<option value="{{ h }}"{{ ' selected' if h == v.open_h }}>{{ t }}</option>{% endfor %}</select></label>
+<label>Closes<select name="close_h">{% for h, t in HOURS_CLOSE %}<option value="{{ h }}"{{ ' selected' if h == v.close_h }}>{{ t }}</option>{% endfor %}</select></label>
+<button class="go">Save venue</button></form>
+{% for c in courts %}<p class="part">{{ ICON[c.sport] }} {{ c.name }}</p>
+<form class="inl" method="post" action="{{ url_for('edit_court', id=c.id) }}">{{ csrf() }}
+<label>Name<input name="name" required maxlength="40" value="{{ c.name }}"></label>
+<label>Sport<select name="sport">{% for s in SPORTS %}<option{{ ' selected' if s == c.sport }}>{{ s }}</option>{% endfor %}</select></label>
+<label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" value="{{ '%.2f' % (c.rate / 100) }}"></label>
+<button class="go sm">Save court</button></form>
+<form class="inl" method="post" action="{{ url_for('delete_court', id=c.id) }}">{{ csrf() }}
+<label><input type="checkbox" name="confirm" value="1" required> Yes, delete {{ c.name }}</label><button class="btn warn sm">Delete court</button></form>
+{% endfor %}</div>{% endif %}
 {% if mine %}<div class="box panel">
 <h3>&#10133; Add a court</h3>
 <p class="mut">Each court gets its own column on the calendar above.</p>
@@ -1560,8 +1651,17 @@ T["dash.html"] = """{% extends "base.html" %}{% block t %}Dashboard{% endblock %
 {% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
 <label>Name<input name="name" required maxlength="80"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label><label>Start date<input type="date" name="starts" min="{{ today }}" required></label>
 <label>Fee per team (PHP)<input name="fee" required inputmode="decimal"></label><label>Team limit<input type="number" name="max_teams" min="2" max="64" value="8" required></label><button class="go">Create liga</button></form></div>{% endif %}</div>
-{% if venues %}<h2>My ligas</h2><div class="scroll"><table><tr><th>Liga</th><th>Sport</th><th>Venue</th><th>Starts</th><th>Fee</th><th>Teams</th></tr>{% for l in ligas %}<tr><td>{{ l.name }}</td><td>{{ l.sport }}</td><td>{{ l.vname }}</td><td>{{ l.starts }}</td><td>{{ l.fee|peso }}</td><td>{{ l.taken }}/{{ l.max_teams }}
-  {% if teams[l.id] %}<small>{{ teams[l.id]|join(', ') }}</small>{% endif %}</td></tr>{% else %}<tr><td colspan="6" class="mut">None yet.</td></tr>{% endfor %}</table></div>{% endif %}
+{% if venues %}<h2>My ligas</h2><div class="scroll"><table><tr><th>Liga</th><th>Sport</th><th>Venue</th><th>Starts</th><th>Fee</th><th>Teams</th><th>Manage</th></tr>{% for l in ligas %}<tr><td>{{ l.name }}</td><td>{{ l.sport }}</td><td>{{ l.vname }}</td><td>{{ l.starts }}</td><td>{{ l.fee|peso }}</td><td>{{ l.taken }}/{{ l.max_teams }}
+{% if teams[l.id] %}<small>{{ teams[l.id]|join(', ') }}</small>{% endif %}</td>
+<td><details class="teams"><summary>Edit / delete</summary>
+<form class="f" method="post" action="{{ url_for('edit_liga', id=l.id) }}">{{ csrf() }}
+<label>Name<input name="name" required maxlength="80" value="{{ l.name }}"></label>
+<label>Start date<input type="date" name="starts" value="{{ l.starts }}" required></label>
+<label>Fee per team (PHP)<input name="fee" required inputmode="decimal" value="{{ '%.2f' % (l.fee / 100) }}"></label>
+<label>Team limit<input type="number" name="max_teams" min="2" max="64" value="{{ l.max_teams }}" required></label>
+<button class="go sm">Save</button></form>
+<form method="post" action="{{ url_for('delete_liga', id=l.id) }}">{{ csrf() }}
+<label><input type="checkbox" name="confirm" value="1" required> Yes, delete this liga</label><button class="btn warn sm">Delete liga</button></form></details></td></tr>{% else %}<tr><td colspan="7" class="mut">None yet.</td></tr>{% endfor %}</table></div>{% endif %}
 <h2>Bookings</h2>{{ bk(bks, 'Captain') }}
 {% else %}
 <div class="stats"><div class="box stat"><small>Paid transactions</small><b>{{ tot.n }}</b></div><div class="box stat"><small>Gross deposits</small><b>{{ tot.gross|peso }}</b></div><div class="box stat"><small>Platform fees ({{ FEE }}%)</small><b>{{ tot.fee|peso }}</b></div>
