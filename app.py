@@ -27,6 +27,7 @@ TZ = timezone(timedelta(hours=float(os.environ.get("PLAYCOURT_TZ_HOURS", "8"))))
 MAX_HOLDS = 3      # unpaid reservations one captain may hold at once (stops slot hoarding)
 DEPOSIT_PCT = 50   # non-refundable deposit = 50% of the slot rate
 HOLD_MIN = 10      # minutes a pending slot stays locked
+MAX_HOURS = 4      # longest single booking, in consecutive hours
 SPORTS = ["Basketball", "Badminton", "Futsal", "Pickleball"]
 TS = "%Y-%m-%d %H:%M:%S"
 ICON = {"Basketball": "\U0001F3C0", "Badminton": "\U0001F3F8", "Futsal": "\u26BD", "Pickleball": "\U0001F3D3"}
@@ -193,14 +194,20 @@ def _close(_):
     d = g.pop("db", None)
     if d: d.close()
 
+def set_slots(d, b, new, old):
+    """Change every hour of a booking's slot run (its first slot plus the following hours-1 hours, same court and day)."""
+    s = d.execute("SELECT court_id, day, hour FROM slots WHERE id=?", (b["slot_id"],)).fetchone()
+    if s: d.execute("UPDATE slots SET status=? WHERE court_id=? AND day=? AND hour>=? AND hour<? AND status=?",
+                    (new, s["court_id"], s["day"], s["hour"], s["hour"] + b["hours"], old))
+
 def release(b, status):
-    """Release a pending hold (slot -> open, booking -> failed/expired)."""
+    """Release a pending hold (slots -> open, booking -> failed/expired)."""
     with tx() as d:
         if d.execute("UPDATE bookings SET status=? WHERE id=? AND status='pending'", (status, b["id"])).rowcount and b["slot_id"]:
-            d.execute("UPDATE slots SET status='open' WHERE id=? AND status='pending'", (b["slot_id"],))
+            set_slots(d, b, "open", "pending")
 def expire():
     cut = (local_now() - timedelta(minutes=HOLD_MIN)).strftime(TS)
-    for b in q("SELECT id,slot_id FROM bookings WHERE status='pending' AND created<?", cut): release(b, "expired")
+    for b in q("SELECT id,slot_id,hours FROM bookings WHERE status='pending' AND created<?", cut): release(b, "expired")
 
 def ensure_slots(v, day):
     n = one("SELECT (SELECT COUNT(*) FROM courts WHERE venue_id=?) * ? ", v["id"], v["close_h"] - v["open_h"])[0]
@@ -220,7 +227,7 @@ def settle(b, ok):
         if d.execute("UPDATE bookings SET status=?, paid_at=? WHERE id=? AND status='pending'",
                      ("paid" if ok else "failed", now() if ok else None, b["id"])).rowcount != 1:
             return False
-        if b["slot_id"]: d.execute("UPDATE slots SET status=? WHERE id=?", ("booked" if ok else "open", b["slot_id"]))
+        if b["slot_id"]: set_slots(d, b, "booked" if ok else "open", "pending")
         if ok:
             cap = d.execute("SELECT name FROM users WHERE id=?", (b["user_id"],)).fetchone()["name"]
             note(d, b["user_id"], "Confirmed %s: %s. Deposit %s paid (non-refundable)." % (b["ref"], b["label"], peso(b["deposit"])))
@@ -261,7 +268,7 @@ def _sec(r):
 @app.context_processor
 def _ctx():
     return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE, initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON, BARANGAYS=BARANGAYS, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
+                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE, initials=initials, av=avatar_tag, SPORTS=SPORTS, MAX_HOURS=MAX_HOURS, ICON=ICON, BARANGAYS=BARANGAYS, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
 def need(*roles):
@@ -684,6 +691,8 @@ def get_day():
     try: d = datetime.strptime(request.args.get("day", ""), "%Y-%m-%d").date()
     except ValueError: d = lo
     return min(max(d, lo), hi), lo, hi
+def get_hours():
+    n = toint(request.args.get("hours")); return n if n and 1 <= n <= MAX_HOURS else 1
 def nav_days(d, lo, hi):
     """Previous / next day links for the calendars (None at the ends of the 30-day window)."""
     return dict(prev=(d - timedelta(days=1)).isoformat() if d > lo else None, next=(d + timedelta(days=1)).isoformat() if d < hi else None)
@@ -701,7 +710,7 @@ def venue(id):
     owner = one("SELECT id, name, photo_v, active FROM users WHERE id=?", v["owner_id"])
     rev = venue_reviews(id)
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts, owner=owner,
-                                                      photos=court_photos(id), MAX_PHOTOS=MAX_PHOTOS, grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **rev, **nav_days(d, lo, hi))
+                                                      photos=court_photos(id), nh=get_hours(), MAX_PHOTOS=MAX_PHOTOS, grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **rev, **nav_days(d, lo, hi))
 
 @app.get("/showcase")
 def showcase():
@@ -729,7 +738,7 @@ def play_sport(sport):
             cl.append({"c": c, "slots": sl, "free": sum(1 for x in sl if x["status"] == "open")})
         out.append({"v": v, "courts": cl})
     days = [{"iso": (lo + timedelta(days=i)).isoformat(), "label": "Today" if i == 0 else "Tomorrow" if i == 1 else (lo + timedelta(days=i)).strftime("%a %b %d")} for i in range(7)]
-    return render_template("play_sport.html", sport=sport, day=day, lo=lo.isoformat(), hi=hi.isoformat(), days=days, out=out)
+    return render_template("play_sport.html", sport=sport, day=day, lo=lo.isoformat(), hi=hi.isoformat(), days=days, out=out, nh=get_hours())
 
 def own_venue(vid):
     return one("SELECT * FROM venues WHERE id=? AND owner_id=?", vid, g.user["id"]) or abort(403)
@@ -892,19 +901,25 @@ def holds(d): return d.execute("SELECT COUNT(*) FROM bookings WHERE user_id=? AN
 @app.post("/book")
 @need("captain")
 def book():
-    sid = toint(request.form.get("slot_id")) or 0; ref = new_ref()
+    sid = toint(request.form.get("slot_id")) or 0; n = toint(request.form.get("hours")) or 1; ref = new_ref()
+    if not 1 <= n <= MAX_HOURS: n = 1
     with tx() as d:
-        s = d.execute("SELECT s.*, c.rate, c.name cname, v.name vname, v.id vid, v.owner_id FROM slots s JOIN courts c ON c.id=s.court_id "
+        s = d.execute("SELECT s.*, c.rate, c.name cname, v.name vname, v.id vid, v.owner_id, v.close_h FROM slots s JOIN courts c ON c.id=s.court_id "
                       "JOIN venues v ON v.id=c.venue_id WHERE s.id=?", (sid,)).fetchone()
         if not s: abort(404)
         back = url_for("venue", id=s["vid"], day=s["day"])
         if past(s["day"], s["hour"]): flash("That time has already passed.", "err"); return redirect(back)
+        if s["hour"] + n > s["close_h"]: flash("That booking would run past closing time. Choose fewer hours.", "err"); return redirect(back)
         if holds(d) >= MAX_HOLDS: flash("You already have %d unpaid reservations. Pay or cancel one first." % MAX_HOLDS, "err"); return redirect(url_for("dash"))
-        if d.execute("UPDATE slots SET status='pending' WHERE id=? AND status='open'", (sid,)).rowcount != 1:   # atomic lock
-            flash("Sorry, that slot is no longer available.", "err"); return redirect(back)
-        dep = (s["rate"] * DEPOSIT_PCT + 50) // 100; fee, _ = split_fee(dep)
-        d.execute("INSERT INTO bookings(ref,user_id,owner_id,venue_id,kind,slot_id,label,deposit,fee,created) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                  (ref, g.user["id"], s["owner_id"], s["vid"], "court", sid, "%s, %s on %s at %s" % (s["vname"], s["cname"], s["day"], hl(s["hour"])), dep, fee, now()))
+        rng = (s["court_id"], s["day"], s["hour"], s["hour"] + n)
+        free = d.execute("SELECT COUNT(*) FROM slots WHERE court_id=? AND day=? AND hour>=? AND hour<? AND status='open'", rng).fetchone()[0]
+        if free != n:   # checked first, inside the write lock, so we never lock only some of the hours
+            flash("Sorry, one of those hours is no longer available. Try fewer hours or another time.", "err"); return redirect(back)
+        d.execute("UPDATE slots SET status='pending' WHERE court_id=? AND day=? AND hour>=? AND hour<? AND status='open'", rng)
+        dep = (s["rate"] * n * DEPOSIT_PCT + 50) // 100; fee, _ = split_fee(dep)
+        when = hl(s["hour"]) if n == 1 else "%s to %s (%d hrs)" % (hl(s["hour"]), hl(s["hour"] + n), n)
+        d.execute("INSERT INTO bookings(ref,user_id,owner_id,venue_id,kind,slot_id,hours,label,deposit,fee,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                  (ref, g.user["id"], s["owner_id"], s["vid"], "court", sid, n, "%s, %s on %s at %s" % (s["vname"], s["cname"], s["day"], when), dep, fee, now()))
     return redirect(url_for("pay", ref=ref))
 
 @app.get("/ligas")
@@ -975,13 +990,13 @@ def ics_fold(line):
         else: cur += ch
     parts.append(cur)
     return "\r\n ".join(parts)
-def make_ics(ref, label, venue, address, day, hour, stamp=None):
+def make_ics(ref, label, venue, address, day, hour, stamp=None, hours=1):
     """One-hour calendar event for a court booking. The venue's local time is converted to UTC so it is right in any calendar."""
     start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=TZ) + timedelta(hours=hour)
     utc = lambda t: t.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//PlayCourt//Booking//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
              "BEGIN:VEVENT", "UID:%s@playcourt" % ref, "DTSTAMP:" + utc(stamp or datetime.now(timezone.utc)),
-             "DTSTART:" + utc(start), "DTEND:" + utc(start + timedelta(hours=1)),
+             "DTSTART:" + utc(start), "DTEND:" + utc(start + timedelta(hours=HOURS_CLOSE)),
              "SUMMARY:" + ics_escape(label), "LOCATION:" + ics_escape("%s, %s" % (venue, address)),
              "DESCRIPTION:" + ics_escape("PlayCourt booking %s. Show this reference to the caretaker when you arrive." % ref),
              "BEGIN:VALARM", "TRIGGER:-PT1H", "ACTION:DISPLAY", "DESCRIPTION:Your court booking starts in 1 hour", "END:VALARM",
@@ -992,10 +1007,10 @@ def make_ics(ref, label, venue, address, day, hour, stamp=None):
 @need("captain")
 def booked_ics(ref):
     """Download the confirmed booking as a calendar file (Google, Apple and Outlook calendars can all open it)."""
-    b = one("SELECT b.ref, b.label, b.status, v.name vname, v.address, s.day, s.hour FROM bookings b JOIN venues v ON v.id=b.venue_id "
+    b = one("SELECT b.ref, b.label, b.hours, b.status, v.name vname, v.address, s.day, s.hour FROM bookings b JOIN venues v ON v.id=b.venue_id "
             "LEFT JOIN slots s ON s.id=b.slot_id WHERE b.ref=? AND b.user_id=?", ref, g.user["id"]) or abort(404)
     if b["status"] != "paid" or not b["day"]: abort(404)   # only paid court bookings have a date and time
-    body = make_ics(b["ref"], b["label"], b["vname"], b["address"], b["day"], b["hour"])
+    body = make_ics(b["ref"], b["label"], b["vname"], b["address"], b["day"], b["hour"], hours=b["hours"])
     return Response(body, mimetype="text/calendar", headers={"Content-Disposition": 'attachment; filename="playcourt-%s.ics"' % b["ref"]})
 
 # ---- venue reviews and star ratings
@@ -1459,9 +1474,10 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 {% if owner and owner.active %}<p class="vowner"><a href="{{ url_for('person', id=owner.id) }}">{{ av(owner) }} Managed by {{ owner.name }}</a>
 {% if v.lat is not none %}<a href="https://www.google.com/maps/dir/?api=1&amp;destination={{ v.lat }},{{ v.lng }}" target="_blank" rel="noopener">&#129517; Directions</a>{% endif %}</p>{% endif %}</div>
 <p class="rate-sum">{% if rating.n %}<span class="stars" role="img" aria-label="{{ rating.avg }} out of 5 stars">{{ rating.avg|stars }}</span> <b>{{ rating.avg }}</b> <a href="#reviews">{{ rating.n }} review{{ '' if rating.n == 1 else 's' }}</a>{% else %}<a href="#reviews">No reviews yet</a>{% endif %}</p>
-<form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
+<form class="row" method="get"><input type="hidden" name="hours" value="{{ nh }}">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}&amp;hours={{ nh }}">&larr; Previous day</a>{% endif %}
 <label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
-{% if next %}<a class="btn ghost sm" href="?day={{ next }}">Next day &rarr;</a>{% endif %}</form>
+{% if next %}<a class="btn ghost sm" href="?day={{ next }}&amp;hours={{ nh }}">Next day &rarr;</a>{% endif %}</form>
+<div class="tabs"><span class="mut">Hours to book:</span>{% for n in range(1, MAX_HOURS + 1) %}<a class="{{ 'on' if n == nh }}" href="?day={{ day }}&amp;hours={{ n }}">{{ n }} hr{{ '' if n == 1 else 's' }}</a>{% endfor %}</div>
 <ul class="legend">
   <li><span class="chip open">Open</span> free to book</li>
   <li><span class="chip pending">Pending</span> someone is paying</li>
@@ -1474,7 +1490,7 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 {% for h in hours %}<tr><th>{{ hl(h) }}</th>{% for c in courts %}{% set s = grid[c.id][h] %}<td>
 {% if s.past %}<span class="chip past">Past</span>
 {% elif mine and s.status in ('open','closed') %}<form method="post" action="{{ url_for('toggle_slot', id=s.id) }}">{{ csrf() }}<button class="chip {{ s.status }}" title="Click to {{ 'close' if s.status=='open' else 'open' }}">{{ s.status|capitalize }}</button></form>
-{% elif s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><button class="chip open">Book</button></form>
+{% elif s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><input type="hidden" name="hours" value="{{ nh }}"><button class="chip open">Book</button></form>
 {% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">Log in to book</a>
 {% else %}<span class="chip {{ s.status }}">{{ s.status|capitalize }}</span>{% endif %}</td>{% endfor %}</tr>{% endfor %}</table></div>
 <p class="mut">Deposit to reserve a slot: {{ DEPOSIT }}% of the hourly rate (non-refundable). A pending slot is held for {{ HOLD }} minutes.</p>{% endif %}
@@ -1596,7 +1612,7 @@ T["booked.html"] = """{% extends "base.html" %}{% block t %}Booked{% endblock %}
     <dl class="sum">
       <dt>Venue</dt><dd>{{ b.vname }}</dd>
       <dt>Address</dt><dd>{{ b.address }}</dd>
-      {% if b.day %}<dt>When</dt><dd>{{ b.day }}, {{ hl(b.hour) }} to {{ hl(b.hour + 1) }}</dd>{% endif %}
+      {% if b.day %}<dt>When</dt><dd>{{ b.day }}, {{ hl(b.hour) }} to {{ hl(b.hour + b.hours) }}</dd>{% endif %}
       {% if b.team %}<dt>Team</dt><dd>{{ b.team }}</dd>{% endif %}
       <dt>Deposit paid</dt><dd><b>{{ b.deposit|peso }}</b></dd>
     </dl>
@@ -1686,13 +1702,14 @@ T["play_sport.html"] = """{% extends "base.html" %}{% block t %}Book {{ sport }}
 <div class="vhead sp-{{ sport }}"><span class="big">{{ ICON[sport] }}</span><h1>{{ sport }} courts</h1><p>Step 2 of 3 &middot; pick a day, then click a time to reserve it.</p></div>
 {% if not user %}<p class="box">&#128274; <a href="{{ url_for('login', next=request.full_path) }}">Log in</a> or <a href="{{ url_for('register') }}">sign up as a Team Captain</a> to book. You can browse times first.</p>
 {% elif user.role!='captain' %}<p class="box">You are logged in as a <b>{{ user.role }}</b>. Only <b>Team Captain</b> accounts can book courts. Sign up with another email as a Team Captain.</p>{% endif %}
-<div class="tabs">{% for d in days %}<a class="{{ 'on' if d.iso==day }}" href="{{ url_for('play_sport', sport=sport, day=d.iso) }}">{{ d.label }}</a>{% endfor %}</div>
-<form class="row" method="get"><label>Other date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go sm">Go</button></form>
+<div class="tabs">{% for d in days %}<a class="{{ 'on' if d.iso==day }}" href="{{ url_for('play_sport', sport=sport, day=d.iso, hours=nh) }}">{{ d.label }}</a>{% endfor %}</div>
+<form class="row" method="get">input type="hidden" name="hours" value="{{ nh }}"><label>Other date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go sm">Go</button></form>
+<div class="tabs"><span class="mut">Hours to book:</span>{% for n in range(1, MAX_HOURS + 1) %}<a class="{{ 'on' if n == nh }}" href="{{ url_for('play_sport', sport=sport, day=day, hours=n) }}">{{ n }} hr{{ '' if n == 1 else 's' }}</a>{% endfor %}</div>
 {% for o in out %}<div class="box"><h2 style="margin-top:0">{{ o.v.name }}</h2><p class="mut">&#128205; {{ o.v.address }} &middot; {{ hrs(o.v.open_h, o.v.close_h) }}</p>
-{% for k in o.courts %}<h3>{{ ICON[sport] }} {{ k.c.name }} <small>&middot; {{ k.c.rate|peso }}/hr &middot; deposit {{ ((k.c.rate*DEPOSIT+50)//100)|peso }}</small></h3>
+{% for k in o.courts %}<h3>{{ ICON[sport] }} {{ k.c.name }} <small>&middot; {{ k.c.rate|peso }}/hr &middot; deposit {{ ((k.c.rate*nh*DEPOSIT+50)//100)|peso }}</small></h3>
 {% if k.slots %}{% for part, lo_h, hi_h in [('&#127749; Morning', 0, 12), ('&#9728;&#65039; Afternoon', 12, 17), ('&#127769; Evening', 17, 24)] %}
 {% set ps = k.slots|selectattr('hour', 'ge', lo_h)|selectattr('hour', 'lt', hi_h)|list %}{% if ps %}
-<p class="part">{{ part|safe }}</p><div class="slots">{% for s in ps %}{% if s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><button class="chip open" title="Reserve {{ hl(s.hour) }}">{{ hl(s.hour) }}</button></form>
+<p class="part">{{ part|safe }}</p><div class="slots">{% for s in ps %}{% if s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><input type="hidden" name="hours" value="{{ nh }}"><button class="chip open" title="Reserve {{ hl(s.hour) }}">{{ hl(s.hour) }}</button></form>
 {% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">{{ hl(s.hour) }}</a>
 {% elif s.status=='open' %}<span class="chip open">{{ hl(s.hour) }}</span>{% else %}<span class="chip {{ s.status }}" title="{{ s.status|capitalize }}">{{ hl(s.hour) }}</span>{% endif %}{% endfor %}</div>
 {% endif %}{% endfor %}
@@ -1882,7 +1899,8 @@ def init(demo=False):
     c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL"); c.executescript(SCHEMA)
     for tbl, cols in (("users", (("phone", "TEXT"), ("recovery", "TEXT"), ("ver", "INTEGER NOT NULL DEFAULT 0"),
                                  ("bio", "TEXT"), ("photo", "BLOB"), ("photo_v", "INTEGER NOT NULL DEFAULT 0"))),
-                      ("venues", (("lat", "REAL"), ("lng", "REAL")))):
+                      ("venues", (("lat", "REAL"), ("lng", "REAL"))),
+                      ("bookings", (("hours", "INTEGER NOT NULL DEFAULT 1"),))):
         have = {r[1] for r in c.execute("PRAGMA table_info(%s)" % tbl)}   # upgrade databases made before these columns existed
         for col, ddl in cols:
             if col not in have: c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, ddl))
