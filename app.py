@@ -293,7 +293,7 @@ SMTP_HOST = os.environ.get("SMTP_HOST", "")         # or any SMTP server instead
 try: SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 except ValueError: SMTP_PORT = 587
 SMTP_USER, SMTP_PASS = os.environ.get("SMTP_USER", ""), os.environ.get("SMTP_PASS", "")
-BASE_URL = os.environ.get("PLAYCOURT_BASE_URL", "").strip().rstrip("/")   # public address; emailed links are built from this
+BASE_URL = (os.environ.get("PLAYCOURT_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")   # public address; emailed links are built from this (Render sets RENDER_EXTERNAL_URL by itself)
 VERIFY_HOURS = 24    # a confirmation link works for 24 hours
 RESEND_SEC = 60      # one email per account per minute at most (stops mail-bombing)
 
@@ -394,6 +394,9 @@ def register():
                "Enter a valid email address." if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120 else
                pw_err(pw, confirm) or
                ("Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None))
+        if not err and (BREVO_KEY or SMTP_HOST) and not mail_ready():   # email is switched on but incomplete: never skip confirmation
+            err = "Sign-up emails are not set up correctly on this server yet (MAIL_FROM or the site address is missing). Please tell the site admin."
+            print("[PlayCourt] Sign-up blocked: set MAIL_FROM and PLAYCOURT_BASE_URL.", flush=True)
         if not err:
             ready = mail_ready(); pw_hash = generate_password_hash(pw); uid = None
             with tx() as d:
@@ -1979,7 +1982,7 @@ def init(demo=False):
 
 init(demo="--demo" in sys.argv)
 if (BREVO_KEY or SMTP_HOST) and not (MAIL_FROM and BASE_URL):
-    print("\n  [PlayCourt] Email needs MAIL_FROM and PLAYCOURT_BASE_URL too (your public https address). Until they are set, new accounts skip email confirmation anywhere except localhost.\n")
+    print("\n  [PlayCourt] Email needs MAIL_FROM and PLAYCOURT_BASE_URL too (your public https address). Until they are set, sign-up is blocked (except on localhost with both set).\n")
 
 if __name__ == "__main__":
     app.run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "5000")), debug=False)
