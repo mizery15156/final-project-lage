@@ -58,6 +58,9 @@ CREATE TABLE IF NOT EXISTS resets(id INTEGER PRIMARY KEY, user_id INTEGER NOT NU
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS email_tokens(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
   token TEXT NOT NULL UNIQUE, expires TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, created TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY, venue_id INTEGER NOT NULL REFERENCES venues(id),
+  user_id INTEGER NOT NULL REFERENCES users(id), stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5),
+  body TEXT, created TEXT NOT NULL, UNIQUE(venue_id, user_id));
 CREATE INDEX IF NOT EXISTS bk_user ON bookings(user_id);
 CREATE INDEX IF NOT EXISTS bk_owner ON bookings(owner_id);
 CREATE INDEX IF NOT EXISTS bk_liga ON bookings(liga_id, status);
@@ -316,13 +319,12 @@ def _sec(r):
     return r
 @app.context_processor
 def _ctx():
-<<<<<<< HEAD
-    return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), MAIL_ON=mail_ready(), VERIFY_HOURS=VERIFY_HOURS, csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE, initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
-=======
-    return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()), csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
-                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE, initials=initials, av=avatar_tag, SPORTS=SPORTS, MAX_HOURS=MAX_HOURS, ICON=ICON, BARANGAYS=BARANGAYS, DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
->>>>>>> 7b5aeae2c7d7054b06a89fdceb8352439bbb43c9
+    return dict(user=g.get("user"), nonce=g.get("nonce", ""), HAS3D=os.path.isfile(model_path()),
+                MAIL_ON=mail_ready(), VERIFY_HOURS=VERIFY_HOURS, MAX_HOURS=MAX_HOURS,
+                csrf=lambda: Markup('<input type="hidden" name="t" value="%s">' % session.get("t", "")),
+                peso=peso, hl=hl, hrs=hrs, HOURS_OPEN=HOURS_OPEN, HOURS_CLOSE=HOURS_CLOSE,
+                initials=initials, av=avatar_tag, SPORTS=SPORTS, ICON=ICON,
+                DEPOSIT=DEPOSIT_PCT, HOLD=HOLD_MIN, FEE="%g" % FEE_PCT, today=today().isoformat())
 app.add_template_filter(peso, "peso")
 
 def need(*roles):
@@ -710,11 +712,8 @@ def venue(id):
     session["seen"] = ([id] + [i for i in session.get("seen", []) if i != id])[:6]   # "Recently viewed" in Discoveries
     owner = one("SELECT id, name, photo_v, active FROM users WHERE id=?", v["owner_id"])
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts, owner=owner,
-<<<<<<< HEAD
-                           grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **nav_days(d, lo, hi))
-=======
-                                                      photos=court_photos(id), nh=get_hours(), MAX_PHOTOS=MAX_PHOTOS, grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine, **rev, **nav_days(d, lo, hi))
->>>>>>> 7b5aeae2c7d7054b06a89fdceb8352439bbb43c9
+                           nh=get_hours(), grid=grid, hours=range(v["open_h"], v["close_h"]), mine=mine,
+                           **venue_reviews(id), **nav_days(d, lo, hi))
 
 @app.get("/showcase")
 def showcase():
@@ -875,8 +874,6 @@ def booked(ref):
     if b["status"] != "paid": return redirect(url_for("pay", ref=ref))
     return render_template("booked.html", b=b)
 
-<<<<<<< HEAD
-=======
 # ---- calendar file (.ics) for a confirmed court booking
 def ics_escape(s):
     """Escape text for an .ics file: backslash, semicolon, comma and line breaks have special meaning there."""
@@ -896,7 +893,7 @@ def make_ics(ref, label, venue, address, day, hour, stamp=None, hours=1):
     utc = lambda t: t.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//PlayCourt//Booking//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
              "BEGIN:VEVENT", "UID:%s@playcourt" % ref, "DTSTAMP:" + utc(stamp or datetime.now(timezone.utc)),
-             "DTSTART:" + utc(start), "DTEND:" + utc(start + timedelta(hours=HOURS_CLOSE)),
+             "DTSTART:" + utc(start), "DTEND:" + utc(start + timedelta(hours=hours)),
              "SUMMARY:" + ics_escape(label), "LOCATION:" + ics_escape("%s, %s" % (venue, address)),
              "DESCRIPTION:" + ics_escape("PlayCourt booking %s. Show this reference to the caretaker when you arrive." % ref),
              "BEGIN:VALARM", "TRIGGER:-PT1H", "ACTION:DISPLAY", "DESCRIPTION:Your court booking starts in 1 hour", "END:VALARM",
@@ -963,7 +960,6 @@ def delete_review(id):
     ex("DELETE FROM reviews WHERE id=?", id); flash("Review deleted.", "ok")
     return redirect(url_for("venue", id=r["venue_id"]) + "#reviews")
 
->>>>>>> 7b5aeae2c7d7054b06a89fdceb8352439bbb43c9
 # ---------------------------------------------------------------- admin
 @app.post("/admin/user/<int:id>/toggle")
 @need("admin")
@@ -1350,12 +1346,8 @@ T["venue.html"] = """{% extends "base.html" %}{% block t %}{{ v.name }}{% endblo
 <div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; {{ hrs(v.open_h, v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p>
 {% if owner and owner.active %}<p class="vowner"><a href="{{ url_for('person', id=owner.id) }}">{{ av(owner) }} Managed by {{ owner.name }}</a>
 {% if v.lat is not none %}<a href="https://www.google.com/maps/dir/?api=1&amp;destination={{ v.lat }},{{ v.lng }}" target="_blank" rel="noopener">&#129517; Directions</a>{% endif %}</p>{% endif %}</div>
-<<<<<<< HEAD
-<form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
-=======
 <p class="rate-sum">{% if rating.n %}<span class="stars" role="img" aria-label="{{ rating.avg }} out of 5 stars">{{ rating.avg|stars }}</span> <b>{{ rating.avg }}</b> <a href="#reviews">{{ rating.n }} review{{ '' if rating.n == 1 else 's' }}</a>{% else %}<a href="#reviews">No reviews yet</a>{% endif %}</p>
 <form class="row" method="get"><input type="hidden" name="hours" value="{{ nh }}">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}&amp;hours={{ nh }}">&larr; Previous day</a>{% endif %}
->>>>>>> 7b5aeae2c7d7054b06a89fdceb8352439bbb43c9
 <label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
 {% if next %}<a class="btn ghost sm" href="?day={{ next }}&amp;hours={{ nh }}">Next day &rarr;</a>{% endif %}</form>
 <div class="tabs"><span class="mut">Hours to book:</span>{% for n in range(1, MAX_HOURS + 1) %}<a class="{{ 'on' if n == nh }}" href="?day={{ day }}&amp;hours={{ n }}">{{ n }} hr{{ '' if n == 1 else 's' }}</a>{% endfor %}</div>
@@ -1755,15 +1747,10 @@ app.jinja_loader = DictLoader(T)
 def init(demo=False):
     c = sqlite3.connect(DB); c.execute("PRAGMA journal_mode=WAL"); c.executescript(SCHEMA)
     for tbl, cols in (("users", (("phone", "TEXT"), ("recovery", "TEXT"), ("ver", "INTEGER NOT NULL DEFAULT 0"),
-<<<<<<< HEAD
                                  ("bio", "TEXT"), ("photo", "BLOB"), ("photo_v", "INTEGER NOT NULL DEFAULT 0"),
                                  ("verified", "INTEGER NOT NULL DEFAULT 1"))),   # existing accounts count as confirmed
-                      ("venues", (("lat", "REAL"), ("lng", "REAL")))):
-=======
-                                 ("bio", "TEXT"), ("photo", "BLOB"), ("photo_v", "INTEGER NOT NULL DEFAULT 0"))),
                       ("venues", (("lat", "REAL"), ("lng", "REAL"))),
                       ("bookings", (("hours", "INTEGER NOT NULL DEFAULT 1"),))):
->>>>>>> 7b5aeae2c7d7054b06a89fdceb8352439bbb43c9
         have = {r[1] for r in c.execute("PRAGMA table_info(%s)" % tbl)}   # upgrade databases made before these columns existed
         for col, ddl in cols:
             if col not in have: c.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, ddl))
