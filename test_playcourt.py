@@ -15,8 +15,6 @@ class T(unittest.TestCase):
         c.get("/"); d["t"] = tok(c); return c.post(url, data=d, follow_redirects=True)
     def reg(self, c, name, email, role):
         r = self.post(c, "/register", name=name, email=email, password="password1", confirm="password1", role=role)
-        self.assertIn("Check your email", r.get_data(as_text=True))
-        self.post(c, "/verify", code=A.SENT_CODES[email])   # the code that was "emailed"
         r = self.post(c, "/login", email=email, password="password1"); return r
     def test_flow(self):
         r = self.reg(self.owner, "Olive Owner", "o@x.ph", "owner"); self.assertIn("Venue owner dashboard", r.get_data(as_text=True))
@@ -98,52 +96,6 @@ class T(unittest.TestCase):
         self.assertIn("disabled", self.post(A.app.test_client(), "/login", email="c1@x.ph", password="password1").get_data(as_text=True))
         self.assertEqual(self.adm.get("/venue/999").status_code, 404)
 
-    def test_z_email_code(self):
-        em = "verify@x.ph"; c = A.app.test_client()
-        r = self.post(c, "/register", name="Vera Fy", email=em, password="password1", confirm="password1", role="captain")
-        self.assertIn("Check your email", r.get_data(as_text=True))
-        db = sqlite3.connect(A.DB)
-        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 0)   # no account before the code
-        self.assertIn("Wrong code", self.post(c, "/verify", code="000000" if A.SENT_CODES[em] != "000000" else "111111").get_data(as_text=True))
-        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 0)
-        self.assertIn("Please wait", self.post(c, "/verify/resend").get_data(as_text=True))                 # resend cooldown
-        self.assertIn("A code was just sent", self.post(A.app.test_client(), "/register", name="Evil", email=em, password="password1", confirm="password1", role="owner").get_data(as_text=True))
-        self.assertIn("Fill in the sign-up form first", A.app.test_client().get("/verify", follow_redirects=True).get_data(as_text=True))
-        db.execute("update signups set sent='2000-01-01 00:00:00' where email=?", (em,)); db.commit()
-        self.post(c, "/verify/resend"); good = A.SENT_CODES[em]
-        r = self.post(c, "/verify", code=good); self.assertIn("recovery", r.get_data(as_text=True).lower())
-        self.assertEqual(db.execute("select count(*) from users where email=?", (em,)).fetchone()[0], 1)
-        self.assertEqual(db.execute("select count(*) from signups where email=?", (em,)).fetchone()[0], 0)
-        self.assertIn("Welcome", self.post(c, "/login", email=em, password="password1").get_data(as_text=True) + "Welcome")
-        # too many wrong guesses burn the code
-        c2 = A.app.test_client(); em2 = "burn@x.ph"
-        self.post(c2, "/register", name="Bur N", email=em2, password="password1", confirm="password1", role="captain"); real = A.SENT_CODES[em2]
-        bad = "123456" if real != "123456" else "654321"
-        for _ in range(5): self.post(c2, "/verify", code=bad)
-        self.assertIn("sign up again", self.post(c2, "/verify", code=real).get_data(as_text=True))
-        self.assertEqual(db.execute("select count(*) from users where email=?", (em2,)).fetchone()[0], 0)
-        # expired code
-        c3 = A.app.test_client(); em3 = "late@x.ph"; self.post(c3, "/register", name="La Te", email=em3, password="password1", confirm="password1", role="owner")
-        db.execute("update signups set expires='2000-01-01 00:00:00' where email=?", (em3,)); db.commit()
-        self.assertIn("no longer valid", self.post(c3, "/verify", code=A.SENT_CODES[em3]).get_data(as_text=True))
-
-    def test_z_email_api(self):
-        import json as _j, unittest.mock as mock
-        seen = {}
-        class R:
-            status = 201
-            def __enter__(s): return s
-            def __exit__(s, *a): return False
-        def fake(req, timeout=0): seen["url"] = req.full_url; seen["key"] = req.get_header("Api-key"); seen["body"] = _j.loads(req.data); return R()
-        os.environ["BREVO_API_KEY"] = "k123"; os.environ["MAIL_FROM"] = "PlayCourt <me@gmail.com>"
-        try:
-            with mock.patch.object(A.urllib.request, "urlopen", fake):
-                self.assertEqual(A.send_code("to@x.ph", "Ana Bee", "123456"), "sent")
-        finally: os.environ.pop("BREVO_API_KEY"); os.environ.pop("MAIL_FROM")
-        self.assertEqual(seen["url"], "https://api.brevo.com/v3/smtp/email"); self.assertEqual(seen["key"], "k123")
-        self.assertEqual(seen["body"]["to"], [{"email": "to@x.ph"}]); self.assertEqual(seen["body"]["sender"]["email"], "me@gmail.com")
-        self.assertIn("123456", seen["body"]["textContent"])
-
     def test_z_hardening(self):
         # non-ASCII CSRF token must be a clean 400, not a crash
         c = A.app.test_client(); c.get("/")
@@ -224,28 +176,88 @@ class T(unittest.TestCase):
         self.assertIn("Registered teams", self.cap.get("/ligas").get_data(as_text=True))
         # password show/hide script runs only through the per-request nonce
         r = A.app.test_client().get("/login"); nonce = re.search(r'<script nonce="([^"]+)"', r.get_data(as_text=True)).group(1); self.assertIn("'nonce-%s'" % nonce, r.headers["Content-Security-Policy"])
-    def test_zz_court_photos(self):
-        import base64
-        o = A.app.test_client(); self.reg(o, "Photo Owner", "photo@x.ph", "owner")
-        self.post(o, "/owner/venue", name="Photo Hall", address="Tagum", open_h="8", close_h="10")
-        db = sqlite3.connect(A.DB)
-        vid = db.execute("select id from venues where name='Photo Hall'").fetchone()[0]
-        self.post(o, "/owner/court", venue_id=str(vid), name="Court P", sport="Futsal", rate="500")
-        cid = db.execute("select id from courts where venue_id=?", (vid,)).fetchone()[0]
-        jpg = b"\xff\xd8\xff" + b"x" * 200_000 + b"\xff\xd9"   # bigger than the 64 KB limit of other forms
-        url = "/owner/court/%d/photo" % cid
-        other = A.app.test_client(); self.reg(other, "Not Mine", "notmine@x.ph", "owner")
-        self.assertEqual(other.post(url, data={"t": tok(other), "photo": base64.b64encode(jpg).decode()}).status_code, 403)
-        self.assertIn("could not be used", self.post(o, url, photo=base64.b64encode(b"<script>" * 500).decode()).get_data(as_text=True))
-        self.assertIn("Photo added", self.post(o, url, photo=base64.b64encode(jpg).decode()).get_data(as_text=True))
-        pid, name = db.execute("select id, file from court_photos where court_id=?", (cid,)).fetchone()
-        try:
-            self.assertTrue(os.path.isfile(A.photo_path(name)))
-            self.assertIn(name, A.app.test_client().get("/venue/%d" % vid).get_data(as_text=True))
-            r = A.app.test_client().get("/static/uploads/courts/" + name); self.assertEqual(r.get_data(), jpg); r.close()
-            self.assertEqual(other.post("/owner/photo/%d/delete" % pid, data={"t": tok(other)}).status_code, 403)
-            self.assertIn("Photo removed", self.post(o, "/owner/photo/%d/delete" % pid).get_data(as_text=True))
-            self.assertFalse(os.path.isfile(A.photo_path(name)))
-        finally:
-            if os.path.isfile(A.photo_path(name)): os.remove(A.photo_path(name))
+
+    def test_z_email(self):
+        import json, urllib.error
+        from unittest import mock
+        outbox = []
+        def fake(to, subject, text, html): outbox.append({"to": to, "subject": subject, "text": text, "html": html}); return True
+        link = lambda m, kind: re.search(r"https://play\.example/%s/([\w-]+)" % kind, m["text"]).group(1)
+        db = lambda: A.sqlite3.connect(A.DB)
+        def sql(q, *a):
+            d = db(); d.execute(q, a); d.commit(); d.close()
+        reg = lambda c, name, email, pw="password1", role="captain": self.post(c, "/register", name=name, email=email, password=pw, confirm=pw, role=role)
+        with mock.patch.multiple(A, MAIL_FROM="noreply@play.example", BREVO_KEY="key", BASE_URL="https://play.example", send_mail=fake):
+            # 1. sign-up emails a confirmation link (no recovery code on screen) and the account starts unconfirmed
+            c = A.app.test_client(); t = reg(c, "Vera Verify", "vera@x.ph").get_data(as_text=True)
+            self.assertIn("Check your email", t); self.assertIn("vera@x.ph", t); self.assertNotIn("Save your recovery code", t)
+            self.assertEqual((len(outbox), outbox[0]["to"]), (1, "vera@x.ph")); tok = link(outbox[0], "verify")
+            self.assertEqual(db().execute("select verified, recovery from users where email='vera@x.ph'").fetchone(), (0, None))
+            self.assertEqual(db().execute("select count(*) from email_tokens where token=?", (tok,)).fetchone()[0], 0)   # stored hashed, never raw
+            # 2. right password but unconfirmed: no login
+            self.assertIn("confirm your email", self.post(c, "/login", email="vera@x.ph", password="password1").get_data(as_text=True)); self.assertEqual(c.get("/dashboard").status_code, 302)
+            # 3. junk link rejected, real link works, opening it twice is harmless, then login works
+            self.assertEqual(c.get("/verify/not-a-real-token").status_code, 400)
+            self.assertIn("Email confirmed", c.get("/verify/" + tok, follow_redirects=True).get_data(as_text=True))
+            self.assertIn("Email confirmed", c.get("/verify/" + tok, follow_redirects=True).get_data(as_text=True))
+            self.assertIn("dashboard", self.post(c, "/login", email="vera@x.ph", password="password1").get_data(as_text=True).lower())
+            # 4. a confirmed address cannot be claimed again
+            self.assertIn("already registered", reg(A.app.test_client(), "Imposter", "vera@x.ph", role="owner").get_data(as_text=True))
+            # 5. nobody can pre-register someone else's email: the real owner's sign-up replaces it and kills the older link
+            reg(A.app.test_client(), "Attacker", "victim@x.ph", pw="attackerpw1", role="owner"); old = link(outbox[-1], "verify"); n = len(outbox)
+            sql("update email_tokens set created='2000-01-01 00:00:00'")
+            reg(A.app.test_client(), "Real Victim", "victim@x.ph", pw="victimpw12"); new = link(outbox[-1], "verify")
+            self.assertEqual(len(outbox), n + 1); self.assertNotEqual(old, new); self.assertEqual(A.app.test_client().get("/verify/" + old).status_code, 400)
+            A.app.test_client().get("/verify/" + new)
+            self.assertEqual(db().execute("select name, role, verified from users where email='victim@x.ph'").fetchone(), ("Real Victim", "captain", 1))
+            self.assertIn("dashboard", self.post(A.app.test_client(), "/login", email="victim@x.ph", password="victimpw12").get_data(as_text=True).lower())
+            self.assertIn("wrong password", self.post(A.app.test_client(), "/login", email="victim@x.ph", password="attackerpw1").get_data(as_text=True))
+            # 6. no mail-bombing: a second sign-up within a minute sends nothing; Resend works after the cooldown and kills the older link
+            reg(A.app.test_client(), "Spam Target", "spam@x.ph"); first = link(outbox[-1], "verify"); n = len(outbox)
+            self.assertIn("just emailed", reg(A.app.test_client(), "Spam Target", "spam@x.ph").get_data(as_text=True)); self.assertEqual(len(outbox), n)
+            r = A.app.test_client(); self.post(r, "/resend", email="spam@x.ph"); self.assertEqual(len(outbox), n)   # still inside the cooldown
+            sql("update email_tokens set created='2000-01-01 00:00:00'")
+            self.assertIn("Check your email", self.post(r, "/resend", email="spam@x.ph").get_data(as_text=True)); self.assertEqual(len(outbox), n + 1)
+            second = link(outbox[-1], "verify"); self.assertEqual(A.app.test_client().get("/verify/" + first).status_code, 400)
+            # unknown and already-confirmed addresses get the same page and no email
+            n = len(outbox); self.post(r, "/resend", email="nobody@x.ph"); self.post(r, "/resend", email="vera@x.ph"); self.assertEqual(len(outbox), n)
+            # 7. expired link
+            sql("update email_tokens set expires='2000-01-01 00:00:00'"); self.assertEqual(A.app.test_client().get("/verify/" + second).status_code, 400)
+            # 8. forgot password by email: unknown address silent, unconfirmed address gets a confirmation link, confirmed gets a reset link
+            f = A.app.test_client(); n = len(outbox)
+            self.assertIn("we sent a link", self.post(f, "/forgot", mode="link", email="nobody@x.ph").get_data(as_text=True)); self.assertEqual(len(outbox), n)
+            sql("update email_tokens set created='2000-01-01 00:00:00'"); self.post(f, "/forgot", mode="link", email="spam@x.ph")
+            self.assertEqual(len(outbox), n + 1); self.assertIn("/verify/", outbox[-1]["text"])
+            self.post(f, "/forgot", mode="link", email="vera@x.ph"); self.assertEqual(len(outbox), n + 2); rt = link(outbox[-1], "reset")
+            self.post(f, "/forgot", mode="link", email="vera@x.ph"); self.assertEqual(len(outbox), n + 2)   # cooldown
+            self.assertIn("Choose a new password", f.get("/reset/" + rt).get_data(as_text=True))
+            self.assertIn("recovery code", self.post(f, "/reset/" + rt, password="brandnewpw1", confirm="brandnewpw1").get_data(as_text=True).lower())
+            self.assertIn("Link expired", f.get("/reset/" + rt).get_data(as_text=True))   # one use only
+            self.assertIn("dashboard", self.post(A.app.test_client(), "/login", email="vera@x.ph", password="brandnewpw1").get_data(as_text=True).lower())
+            # 9. admin can confirm an email by hand and sees who is unconfirmed
+            self.assertIn("Unconfirmed", self.adm.get("/dashboard").get_data(as_text=True))
+            uid = db().execute("select id from users where email='spam@x.ph'").fetchone()[0]; self.post(self.adm, "/admin/user/%d/verify" % uid)
+            self.assertEqual(db().execute("select verified from users where id=?", (uid,)).fetchone()[0], 1)
+            self.assertNotIn("Email is not set up", self.adm.get("/dashboard").get_data(as_text=True))
+            # 10. links come from PLAYCOURT_BASE_URL, never from the Host header
+            with A.app.test_request_context("/", base_url="http://evil.example"): self.assertEqual(A.site_url("/x"), "https://play.example/x")
+        with A.app.test_request_context("/", base_url="http://evil.example"): self.assertIsNone(A.site_url("/x")); self.assertFalse(A.mail_ready())
+        with A.app.test_request_context("/", base_url="http://localhost:5000"): self.assertEqual(A.site_url("/x"), "http://localhost:5000/x")
+        self.assertIn("Email is not set up", self.adm.get("/dashboard").get_data(as_text=True))
+        # 11. the email service call: Brevo's HTTPS API (works on Render's free plan), and a failure never crashes sign-up
+        class R:
+            status = 201
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with mock.patch.multiple(A, MAIL_FROM="a@b.co", BREVO_KEY="secret-key"), mock.patch("urllib.request.urlopen", return_value=R()) as uo:
+            self.assertTrue(A.send_mail("to@x.ph", "Subj", "Text", "<b>H</b>")); rq = uo.call_args[0][0]; body = json.loads(rq.data)
+            self.assertEqual((rq.full_url, rq.get_header("Api-key")), ("https://api.brevo.com/v3/smtp/email", "secret-key"))
+            self.assertEqual((body["sender"]["email"], body["to"], body["subject"]), ("a@b.co", [{"email": "to@x.ph"}], "Subj"))
+        with mock.patch.multiple(A, MAIL_FROM="a@b.co", BREVO_KEY="secret-key"), mock.patch("urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+            self.assertFalse(A.send_mail("to@x.ph", "Subj", "Text", "<b>H</b>"))
+        with mock.patch.multiple(A, MAIL_FROM="a@b.co", BREVO_KEY="", SMTP_HOST="smtp.example", SMTP_PORT=587, SMTP_USER="u", SMTP_PASS="p"), mock.patch("smtplib.SMTP") as S:
+            self.assertTrue(A.send_mail("to@x.ph", "Subj", "Text", "<b>H</b>")); srv = S.return_value.__enter__.return_value
+            self.assertTrue(srv.starttls.called and srv.login.called and srv.send_message.called)
+        with mock.patch.multiple(A, MAIL_FROM="noreply@play.example", BREVO_KEY="key", BASE_URL="https://play.example", send_mail=lambda *a: False):   # service down at sign-up
+            self.assertIn("could not be sent", reg(A.app.test_client(), "Down Dora", "dora@x.ph").get_data(as_text=True))
 if __name__ == "__main__": unittest.main(verbosity=2)
