@@ -26,23 +26,30 @@ The page `/showcase` uses Google's `<model-viewer>` (loaded from ajax.googleapis
 Only that page gets a wider Content-Security-Policy; every other page stays strict.
 The model is about 48 MB (1.5 million triangles), so it is a dedicated page and not loaded on the home page.
 
-## Email verification code (sign-up)
+## Email confirmation (sign-up link, forgot password)
 
-Signing up is two steps: the form, then a 6-digit code sent by email (valid 10 minutes, 5 tries, "send a new code" every 60 seconds).
-The account is only created after the code is correct.
+When email is set up, signing up sends a confirmation link and the account works only after the link is opened (24 hours).
+"Forgot password" also emails a reset link (60 minutes, one use). When email is NOT set up, nothing changes: no confirmation is
+needed and sign-up shows the recovery code, so local testing still works. Accounts made before this feature count as confirmed.
 
-Set these environment variables so the email is really sent (example for Gmail with an App Password):
+Render's free plan blocks SMTP ports, so the default sender uses Brevo's HTTPS API, which works on any plan.
 
-    SMTP_HOST=smtp.gmail.com
-    SMTP_PORT=587
-    SMTP_USER=yourname@gmail.com
-    SMTP_PASS=your-16-letter-app-password
-    SMTP_FROM=PlayCourt <yourname@gmail.com>
+1. Make a free Brevo account, add and verify a sender address, and create an API key.
+2. Add these environment variables (Render: Environment tab), then redeploy:
 
-If `SMTP_HOST` is not set (local testing), the code is printed in the terminal where `python app.py` is running instead.
+| Name | Value |
+|---|---|
+| `BREVO_API_KEY` | the API key from Brevo |
+| `PLAYCOURT_MAIL_FROM` | the sender address you verified in Brevo |
+| `PLAYCOURT_BASE_URL` | your public address, e.g. `https://your-app.onrender.com` (no trailing slash) |
+
+`PLAYCOURT_BASE_URL` is required: links in emails are built from it and never from the browser's Host header.
+Optional: `PLAYCOURT_MAIL_NAME` (sender name). To use plain SMTP instead (paid Render plans, ports 465/587), set
+`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS` with `PLAYCOURT_MAIL_FROM` and leave `BREVO_API_KEY` empty.
+The server log says at start-up whether email is on. The admin dashboard warns when it is off and has a "Confirm email" button for stuck accounts.
 
 ## Deploy on Render
 
 Build command: `pip install -r requirements.txt`
 Start command: `gunicorn app:app --workers 1 --threads 4`
-Environment: `SECRET_KEY`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`, `PLAYCOURT_DB=/var/data/playcourt.db` (with a persistent disk mounted at `/var/data`), `PLAYCOURT_ADMIN_PASSWORD`, `PLAYCOURT_HTTPS=1`.
+Environment: `SECRET_KEY`, `PLAYCOURT_DB=/var/data/playcourt.db` (with a persistent disk mounted at `/var/data`), `PLAYCOURT_ADMIN_PASSWORD`, `PLAYCOURT_HTTPS=1`.
