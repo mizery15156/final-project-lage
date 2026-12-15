@@ -146,7 +146,7 @@ def pw_err(pw, confirm):
             "Passwords do not match." if pw != confirm else None)
 
 app = Flask(__name__)
-MODELS = {   # sport -> 3D model. Files live in static/models/ and are served at /static/models/<file>.
+MODELS = {   # sport -> 3D model. Files live in static/models/ and are served at /static/models/<file>. Add a sport here when you have its model.
     "Pickleball": "models/tickleballs.glb",
     "Basketball": "models/Btballs.glb",
 }
