@@ -146,7 +146,11 @@ def pw_err(pw, confirm):
             "Passwords do not match." if pw != confirm else None)
 
 app = Flask(__name__)
-MODEL_REL = "models/tickleballs.glb"        # lives in static/models/ so Flask serves it at /static/models/tickleballs.glb
+MODELS = {   # sport -> 3D model. Files live in static/models/ and are served at /static/models/<file>.
+    "Pickleball": "models/tickleballs.glb",
+    "Basketball": "models/Btballs.glb",
+}
+
 def model_path(): return os.path.join(app.static_folder, MODEL_REL)
 PHOTO_REL = "uploads/courts"                # court photos are saved in static/uploads/courts/
 MAX_PHOTOS = 6                              # per court
