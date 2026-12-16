@@ -463,7 +463,8 @@ def login():
             flash("Please confirm your email before logging in. Open the link we emailed you, or ask for a new one below.", "err")
         elif good:
             FAILS.pop(key, None); keep = session["t"]; session.clear(); session["t"] = keep
-            session["uid"] = u["id"]; session["ver"] = u["ver"]; session.permanent = True
+            ex("UPDATE users SET ver=ver+1 WHERE id=?", u["id"])   # one active login per account: ends all older sessions
+            session["uid"] = u["id"]; session["ver"] = u["ver"] + 1; session.permanent = True
             return redirect(safe_next(request.args.get("next", "")))
         else:
             FAILS[key] = tries + [datetime.now()]
