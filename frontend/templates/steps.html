@@ -1,0 +1,2 @@
+<ol class="stepper" aria-label="Booking steps">{% for t in ['Choose a sport', 'Pick a time', 'Pay the deposit'] %}
+<li class="{{ 'done' if loop.index < step else 'on' if loop.index == step }}"><i>{{ '&#10003;'|safe if loop.index < step else loop.index }}</i>{{ t }}</li>{% endfor %}</ol>

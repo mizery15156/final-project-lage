@@ -1,0 +1,23 @@
+{% extends "base.html" %}{% block t %}Sign up{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Create your account</h1>
+    <p class="mut">Free to join. Pick how you will use PlayCourt.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <fieldset class="roles"><legend>I am a</legend>
+        <label class="role"><input type="radio" name="role" value="captain" checked><span>&#127936;<b>Team captain</b><small>Book courts and join ligas</small></span></label>
+        <label class="role"><input type="radio" name="role" value="owner"><span>&#127967;<b>Venue owner</b><small>List courts and manage slots</small></span></label>
+      </fieldset>
+      <label>Full name<input name="name" required maxlength="60" autocomplete="name" placeholder="Juan Dela Cruz"></label>
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <label>Password<span class="pw"><input type="password" name="password" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="At least 8 characters"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <label>Confirm password<span class="pw"><input type="password" name="confirm" required minlength="8" maxlength="100" autocomplete="new-password" placeholder="Type it again"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <p class="hint">We will email you a link to confirm your address before you can log in.</p>
+      <p class="terms">By signing up you agree that reservation deposits are non-refundable
+        and that your details are handled under the Data Privacy Act of 2012.</p>
+      <button class="go">Sign up</button>
+    </form>
+    <p class="mut">Already have an account? <a href="{{ url_for('login') }}">Log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}

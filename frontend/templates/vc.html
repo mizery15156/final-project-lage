@@ -1,0 +1,9 @@
+{% macro vcard(v, badge='') %}<a class="card" href="{{ url_for('venue', id=v.id) }}">
+<div class="vb sp-{{ (v.sports or 'Basketball').split(',')[0] }}">{% for s in (v.sports or '').split(',') if s %}<span>{{ ICON[s] }}</span>{% endfor %}{% if badge %}<em class="badge">{{ badge }}</em>{% endif %}</div>
+<h3>{{ v.name }}</h3><p class="mut">&#128205; {{ v.address }}</p>
+{% if v.nrev %}<p class="rate"><span class="stars" role="img" aria-label="{{ v.rating }} out of 5 stars">{{ v.rating|stars }}</span> <b>{{ v.rating }}</b> <small>({{ v.nrev }})</small></p>{% endif %}{% if v.sports %}<p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p>
+{% else %}<p class="mut">No courts listed yet</p>{% endif %}</a>{% endmacro %}
+{% macro pcard(u) %}<a class="card pcard" href="{{ url_for('person', id=u.id) }}">{{ av(u, 'md') }}<div><h3>{{ u.name }}</h3>
+<span class="chip role-{{ u.role }}">{{ 'Venue owner' if u.role == 'owner' else 'Team captain' if u.role == 'captain' else u.role|capitalize }}</span>
+{% if u.role == 'owner' %}<small> &middot; {{ u.nv }} venue{{ '' if u.nv == 1 else 's' }}</small>{% endif %}
+{% if u.bio %}<p class="mut">{{ u.bio|truncate(90) }}</p>{% endif %}</div></a>{% endmacro %}

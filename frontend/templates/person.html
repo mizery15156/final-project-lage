@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% from "vc.html" import vcard with context %}{% block t %}{{ p.name }}{% endblock %}{% block c %}
+<div class="box phead">
+  {{ av(p, 'lg') }}
+  <div style="flex:1 1 260px"><p class="eyebrow"><i></i> {{ 'Venue owner' if p.role == 'owner' else 'Team captain' if p.role == 'captain' else 'Administrator' }}</p>
+    <h1>{{ p.name }}</h1>
+    {% if is_admin %}<p class="mut" style="margin:0">{{ p.email }}{% if p.phone %} &middot; {{ p.phone }}{% endif %}{% if not p.active %} &middot; <span class="chip closed">Disabled</span>{% endif %}</p>{% endif %}
+    <p class="bio">{{ p.bio or ('No description yet.' if not is_me else 'You have not written a description yet.') }}</p>
+    {% if is_me %}<p style="margin:.6rem 0 0"><a class="btn sm" href="{{ url_for('profile') }}">&#9999;&#65039; Edit profile</a></p>{% endif %}</div>
+  <div class="stats">{% if p.role == 'owner' %}<div class="box stat"><small>Venues</small><b>{{ venues|length }}</b></div>
+    {% else %}<div class="box stat"><small>Games booked</small><b>{{ games }}</b></div><div class="box stat"><small>Liga teams</small><b>{{ teams|length }}</b></div>{% endif %}</div>
+</div>
+{% if p.role == 'owner' %}<h2>&#127967; Venues by {{ p.name.split()[0] }}</h2>
+  <div class="cards">{% for v in venues %}{{ vcard(v) }}{% else %}<p class="mut">No venues with courts yet.</p>{% endfor %}</div>
+{% elif teams %}<h2>&#127942; Liga teams</h2><div class="list">{% for t in teams %}
+  <div class="lrow"><span class="lic sp-{{ t.sport }}">{{ ICON[t.sport] }}</span><span><b>{{ t.team }}</b><br><small>{{ t.lname }} &middot; {{ t.sport }} &middot; starts {{ t.starts }}</small></span></div>{% endfor %}</div>
+{% endif %}{% endblock %}

@@ -1,0 +1,31 @@
+{% extends "base.html" %}{% block t %}Pay deposit{% endblock %}{% block c %}
+{% if b.kind == 'court' %}{% with step=3 %}{% include "steps.html" %}{% endwith %}{% endif %}
+<h1>Pay your deposit</h1>
+<div class="paygrid">
+  <div class="box receipt">
+    <p class="mut">Reference</p>
+    <p class="ref">{{ b.ref }}</p>
+    <h3>{{ b.label }}</h3>
+    <dl class="sum">
+      <dt>Deposit due now</dt><dd><b>{{ b.deposit|peso }}</b></dd>
+      <dt>PlayCourt service fee ({{ FEE }}%)</dt><dd>{{ b.fee|peso }}</dd>
+      <dt>Goes to the venue</dt><dd>{{ (b.deposit - b.fee)|peso }}</dd>
+    </dl>
+    <small>Includes {{ FEE }}% PlayCourt service fee ({{ b.fee|peso }}). Non-refundable.</small>
+  </div>
+  <div class="box">
+  {% if b.status == 'pending' %}
+    <p><b>Your slot is held for {{ hold }} minutes.</b> <span class="mut">About {{ (left + 59) // 60 }} min left.</span></p>
+    <div class="hold" aria-hidden="true"><span style="width:{{ left * 100 // (hold * 60) }}%;animation-duration:{{ left }}s"></span></div>
+    <p><b>GCash (Sandbox)</b>: no real money is charged. Choose a test outcome:</p>
+    <form method="post" class="paybtns">{{ csrf() }}
+      <button class="btn dark big" name="action" value="pay">Pay {{ b.deposit|peso }} with GCash (test)</button>
+      <button class="btn warn" name="action" value="fail">Simulate failed payment</button>
+      <button class="btn ghost" name="action" value="cancel">Cancel reservation</button>
+    </form>
+  {% else %}
+    <p>Status: <span class="chip {{ b.status }}">{{ b.status|capitalize }}</span></p>
+    <a class="btn" href="{{ url_for('dash') }}">Go to dashboard</a>
+  {% endif %}
+  </div>
+</div>{% endblock %}

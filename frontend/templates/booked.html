@@ -1,0 +1,20 @@
+{% extends "base.html" %}{% block t %}Booked{% endblock %}{% block c %}
+<section class="done-pg">
+  <p class="tick" aria-hidden="true">&#10003;</p>
+  <h1>You're booked!</h1>
+  <p class="mut">We sent a confirmation to you and to the venue owner.</p>
+  <div class="box receipt">
+    <p class="mut">Reference</p>
+    <p class="ref">{{ b.ref }}</p>
+    <h3>{{ b.label }}</h3>
+    <dl class="sum">
+      <dt>Venue</dt><dd>{{ b.vname }}</dd>
+      <dt>Address</dt><dd>{{ b.address }}</dd>
+      {% if b.day %}<dt>When</dt><dd>{{ b.day }}, {{ hl(b.hour) }} to {{ hl(b.hour + 1) }}</dd>{% endif %}
+      {% if b.team %}<dt>Team</dt><dd>{{ b.team }}</dd>{% endif %}
+      <dt>Deposit paid</dt><dd><b>{{ b.deposit|peso }}</b></dd>
+    </dl>
+    <small>Show this reference to the caretaker when you arrive. The deposit is non-refundable.</small>
+  </div>
+  <p class="cta"><a class="btn" href="{{ url_for('dash') }}">Go to my dashboard</a>{% if b.day %}<a class="btn ghost" href="{{ url_for('booked_ics', ref=b.ref) }}">&#128197; Add to calendar</a>{% endif %}<a class="btn ghost" href="{{ url_for('play') }}">Book another court</a></p>
+</section>{% endblock %}

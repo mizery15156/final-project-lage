@@ -1,0 +1,73 @@
+{% extends "base.html" %}{% block t %}Dashboard{% endblock %}{% block c %}
+<p class="eyebrow"><i></i> Hi, {{ user.name.split()[0] }}</p>
+<h1>{{ {'captain':'Team captain','owner':'Venue owner','admin':'Administrator'}[user.role] }} dashboard</h1>
+{% if notes %}<div class="box">
+  <h3>&#128276; Notifications</h3>
+  <ul class="notes">{% for n in notes %}
+    <li><span>{{ n.msg }}</span><small>{{ n.created }}</small></li>{% endfor %}
+  </ul>
+</div>{% endif %}
+{% macro bk(rows, who) %}<div class="scroll"><table><tr><th>Ref</th><th>Booking</th>{% if who %}<th>{{ who }}</th>{% endif %}<th>Status</th><th>Deposit</th><th>Fee</th><th>To owner</th>{% if user.role=='admin' %}<th>Payout</th>{% endif %}</tr>
+{% for b in rows %}<tr><td>{{ b.ref }}</td><td>{{ b.label }}</td>{% if who %}<td>{{ b.cap if user.role=='owner' else b.oname }}</td>{% endif %}<td><span class="chip {{ b.status }}">{{ b.status|capitalize }}</span>{% if b.status=='pending' and user.role=='captain' %} <a href="{{ url_for('pay', ref=b.ref) }}">Pay</a>{% endif %}</td>
+<td>{{ b.deposit|peso }}</td><td>{{ b.fee|peso }}</td><td>{{ (b.deposit-b.fee)|peso }}</td>
+{% if user.role=='admin' %}<td>{% if b.payout_at %}Released {{ b.payout_at }}{% else %}<form method="post" action="{{ url_for('payout', id=b.id) }}">{{ csrf() }}<button class="go sm">Mark released</button></form>{% endif %}</td>{% endif %}</tr>
+{% else %}<tr><td colspan="9" class="empty">
+  <b>Nothing here yet.</b>
+  {% if user.role == 'captain' %}<br><a href="{{ url_for('play') }}">Book your first court &rarr;</a>{% endif %}
+</td></tr>{% endfor %}</table></div>{% endmacro %}
+{% macro report() %}<form class="row noprint" method="get"><label>Month<input type="month" name="month" value="{{ month or '' }}"></label>
+<button class="go sm">Filter</button>{% if month %}<a href="{{ url_for('dash') }}">Show all time</a>{% endif %}<small>Tip: press Ctrl+P to print this report.</small></form>
+<p class="mut">{{ 'Paid in ' ~ month if month else 'All time' }}</p>{% endmacro %}
+{% macro monm(rows) %}<div class="scroll"><table><tr><th>Month</th><th>Paid bookings</th><th>Gross</th><th>Service fee</th><th>Net to owners</th></tr>
+{% for r in rows %}<tr><td><a href="{{ url_for('dash', month=r.m) }}">{{ r.m }}</a></td><td>{{ r.n }}</td><td>{{ r.gross|peso }}</td><td>{{ r.fee|peso }}</td><td>{{ r.net|peso }}</td></tr>
+{% else %}<tr><td colspan="5" class="empty">No paid bookings yet.</td></tr>{% endfor %}</table></div>{% endmacro %}
+{% macro incm(rows) %}<div class="scroll"><table><tr><th>Venue</th><th>Paid bookings</th><th>Gross</th><th>Service fee</th><th>Net to owner</th></tr>
+{% for r in rows %}<tr><td>{{ r.name }}</td><td>{{ r.n }}</td><td>{{ r.gross|peso }}</td><td>{{ r.fee|peso }}</td><td>{{ r.net|peso }}</td></tr>{% else %}<tr><td colspan="5" class="mut">No venues.</td></tr>{% endfor %}</table></div>{% endmacro %}
+{% if user.role=='captain' %}
+{% set paid = bks|selectattr('status', 'equalto', 'paid')|list %}{% set pend = bks|selectattr('status', 'equalto', 'pending')|list %}
+<div class="stats">
+  <div class="box stat"><small>Total bookings</small><b>{{ bks|length }}</b></div>
+  <div class="box stat"><small>Confirmed</small><b>{{ paid|length }}</b></div>
+  <div class="box stat"><small>Waiting for payment</small><b>{{ pend|length }}</b></div>
+  <div class="box stat"><small>Deposits paid</small><b>{{ paid|sum(attribute='deposit')|peso }}</b></div>
+</div>
+{% if next %}<h2>My upcoming games</h2><div class="cards">{% for n in next %}
+<a class="card" href="{{ url_for('booked', ref=n.ref) }}"><span class="when">&#128197; {{ 'Today' if n.day == today else n.day }} &middot; {{ hl(n.hour) }}</span>
+<h3>{{ ICON[n.sport] }} {{ n.vname }}</h3><p class="mut">{{ n.cname }} &middot; {{ n.address }}</p><small>Ref {{ n.ref }}</small></a>{% endfor %}</div>{% endif %}
+{% if pend %}<p class="fl warnfl">&#9203; You have {{ pend|length }} unpaid reservation{{ '' if pend|length == 1 else 's' }}.
+  Pay within {{ HOLD }} minutes or the slot goes back on the calendar. <a href="{{ url_for('pay', ref=pend[0].ref) }}">Pay now &rarr;</a></p>{% endif %}
+<p class="cta"><a class="btn" href="{{ url_for('play') }}">Book a court</a> <a class="btn dark" href="{{ url_for('ligas') }}">Join a liga</a></p>
+<h2>Booking history</h2>{{ bk(bks, none) }}
+{% elif user.role=='owner' %}
+<h2>Income</h2>{{ report() }}{{ incm(inc) }}<h2>Per month</h2>{{ monm(mon) }}<h2>My venues</h2><div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><h3>{{ v.name }}</h3><p class="mut">{{ v.address }}</p>{% if v.lat is none %}<p class="mut">&#9888;&#65039; No location yet, so nearby players can't find this venue.</p>{% endif %}<p>Manage courts and slots</p></a>{% else %}<p class="mut">Add your first venue below.</p>{% endfor %}</div>
+<div class="panels"><div class="box panel"><h3>&#127967; Add venue</h3><form class="inl" method="post" action="{{ url_for('add_venue') }}">{{ csrf() }}<label>Name<input name="name" required maxlength="80"></label><label>Address<input name="address" required maxlength="160"></label>
+<label>Opens<select name="open_h">{% for h, t in HOURS_OPEN %}<option value="{{ h }}"{{ ' selected' if h == 8 }}>{{ t }}</option>{% endfor %}</select></label><label>Closes<select name="close_h">{% for h, t in HOURS_CLOSE %}<option value="{{ h }}"{{ ' selected' if h == 22 }}>{{ t }}</option>{% endfor %}</select></label><button class="go">Add venue</button></form><p class="mut" style="margin:.6rem 0 0">Open 24 hours? Choose <b>12:00 AM (midnight)</b> to open and <b>12:00 AM (midnight, end of day)</b> to close.</p></div>
+{% if venues %}<div class="box panel"><h3>&#127942; Create liga</h3><form class="inl" method="post" action="{{ url_for('add_liga') }}">{{ csrf() }}<label>Venue<select name="venue_id">{% for v in venues %}<option value="{{ v.id }}">{{ v.name }}</option>{% endfor %}</select></label>
+<label>Name<input name="name" required maxlength="80"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label><label>Start date<input type="date" name="starts" min="{{ today }}" required></label>
+<label>Fee per team (PHP)<input name="fee" required inputmode="decimal"></label><label>Team limit<input type="number" name="max_teams" min="2" max="64" value="8" required></label><button class="go">Create liga</button></form></div>{% endif %}</div>
+{% if venues %}<h2>My ligas</h2><div class="scroll"><table><tr><th>Liga</th><th>Sport</th><th>Venue</th><th>Starts</th><th>Fee</th><th>Teams</th><th>Manage</th></tr>{% for l in ligas %}<tr><td>{{ l.name }}</td><td>{{ l.sport }}</td><td>{{ l.vname }}</td><td>{{ l.starts }}</td><td>{{ l.fee|peso }}</td><td>{{ l.taken }}/{{ l.max_teams }}
+{% if teams[l.id] %}<small>{{ teams[l.id]|join(', ') }}</small>{% endif %}</td>
+<td><details class="teams"><summary>Edit / delete</summary>
+<form class="f" method="post" action="{{ url_for('edit_liga', id=l.id) }}">{{ csrf() }}
+<label>Name<input name="name" required maxlength="80" value="{{ l.name }}"></label>
+<label>Start date<input type="date" name="starts" value="{{ l.starts }}" required></label>
+<label>Fee per team (PHP)<input name="fee" required inputmode="decimal" value="{{ '%.2f' % (l.fee / 100) }}"></label>
+<label>Team limit<input type="number" name="max_teams" min="2" max="64" value="{{ l.max_teams }}" required></label>
+<button class="go sm">Save</button></form>
+<form method="post" action="{{ url_for('delete_liga', id=l.id) }}">{{ csrf() }}
+<label><input type="checkbox" name="confirm" value="1" required> Yes, delete this liga</label><button class="btn warn sm">Delete liga</button></form></details></td></tr>{% else %}<tr><td colspan="7" class="mut">None yet.</td></tr>{% endfor %}</table></div>{% endif %}
+<h2>Bookings</h2>{{ bk(bks, 'Captain') }}
+{% else %}
+<div class="stats"><div class="box stat"><small>Paid transactions</small><b>{{ tot.n }}</b></div><div class="box stat"><small>Gross deposits</small><b>{{ tot.gross|peso }}</b></div><div class="box stat"><small>Platform fees ({{ FEE }}%)</small><b>{{ tot.fee|peso }}</b></div>
+<div class="box stat"><small>Owner payouts due</small><b>{{ tot.due|peso }}</b></div><div class="box stat"><small>Payouts released</small><b>{{ tot.sent|peso }}</b></div></div>
+<h2>Income per venue</h2>{{ report() }}{{ incm(inc) }}<h2>Platform income per month</h2>{{ monm(mon) }}<h2>Payouts</h2>{{ bk(bks, 'Owner') }}
+<h2 id="users">User accounts</h2>
+{% if not mail_ok %}<p class="fl warnfl">&#9993;&#65039; Email is not set up on this server, so new accounts skip email confirmation. Set MAIL_FROM, BREVO_API_KEY (or SMTP_HOST) and PLAYCOURT_BASE_URL (your site's https address).</p>{% endif %}
+{% if resetlink %}<div class="box tip"><h3>&#128273; Reset link for {{ resetlink.name }}</h3>
+  <p class="mut">Send this to {{ resetlink.email }}. It works once and expires in 60 minutes. Only share it with the account owner.</p>
+  <div class="copyrow"><input readonly value="{{ resetlink.url }}" aria-label="Reset link"><button type="button" class="go sm" data-copy="{{ resetlink.url }}">Copy</button></div></div>{% endif %}
+<div class="scroll"><table><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th></th></tr>{% for u in users %}<tr><td>{{ u.name }}</td><td>{{ u.email }}</td><td><span class="chip role-{{ u.role }}">{{ u.role|capitalize }}</span></td>
+<td><span class="chip {{ 'paid' if u.active else 'closed' }}">{{ 'Active' if u.active else 'Disabled' }}</span>{% if not u.verified %} <span class="chip pending">Unconfirmed</span>{% endif %}</td>
+<td>{% if u.role!='admin' %}<div class="acts"><form method="post" action="{{ url_for('toggle_user', id=u.id) }}">{{ csrf() }}<button class="go sm">{{ 'Disable' if u.active else 'Enable' }}</button></form>
+{% if not u.verified %}<form method="post" action="{{ url_for('admin_verify', id=u.id) }}">{{ csrf() }}<button class="btn ghost sm" title="Mark this email as confirmed">Confirm email</button></form>{% endif %}
+<form method="post" action="{{ url_for('admin_reset', id=u.id) }}">{{ csrf() }}<button class="btn ghost sm" title="Create a one-time password reset link">Reset link</button></form></div>{% endif %}</td></tr>{% endfor %}</table></div>{% endif %}{% endblock %}

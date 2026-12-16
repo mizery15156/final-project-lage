@@ -1,0 +1,43 @@
+{% extends "base.html" %}{% block t %}My profile{% endblock %}{% block c %}
+<div class="box phead">
+  {{ av(user, 'lg') }}
+  <div><p class="eyebrow"><i></i> {{ user.role|capitalize }}</p><h1>{{ user.name }}</h1><p class="mut" style="margin:0">{{ user.email }}{% if user.phone %} &middot; {{ user.phone }}{% endif %}</p>
+    {% if user.bio %}<p class="bio">{{ user.bio }}</p>{% endif %}
+    <p style="margin:.5rem 0 0"><a href="{{ url_for('person', id=user.id) }}">See how others see your profile &rarr;</a></p></div>
+  <div class="stats">{% for label, n in stats %}<div class="box stat"><small>{{ label }}</small><b>{{ n }}</b></div>{% endfor %}</div>
+</div>
+{% if not user.recovery %}<p class="fl warnfl">&#9888;&#65039; You don't have a recovery code yet. Create one below so you can reset your password if you forget it.</p>{% endif %}
+<div class="panels">
+  <div class="box panel"><h3>&#128444;&#65039; Profile picture</h3>
+    <div class="photo-row"><span id="photo-cur">{{ av(user, 'lg') }}</span><canvas id="photo-canvas" class="av lg" width="256" height="256" hidden></canvas>
+      <div><label class="btn ghost sm filebtn">Choose a photo<input type="file" id="photo-file" accept="image/*"></label>
+        <p id="photo-msg" class="hint" role="status">Square photos look best. We crop and shrink it for you.</p></div></div>
+    <div class="acts"><form method="post">{{ csrf() }}<input type="hidden" name="do" value="photo"><input type="hidden" name="photo" id="photo-data">
+      <button class="go sm" id="photo-save" disabled>Save picture</button></form>
+      {% if user.photo_v %}<form method="post">{{ csrf() }}<input type="hidden" name="do" value="photo_remove"><button class="btn warn sm">Remove picture</button></form>{% endif %}</div>
+  </div>
+  <div class="box panel"><h3>&#128100; Profile details</h3>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="details">
+      <label>Full name<input name="name" required maxlength="60" autocomplete="name" value="{{ user.name }}"></label>
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" value="{{ user.email }}"></label>
+      <label>About you <span class="hint">(up to 300 characters, shown on your public profile)</span>
+        <textarea name="bio" maxlength="300" rows="4" placeholder="e.g. Weekend baller and captain of Team Apokon. Always up for a scrimmage!">{{ user.bio or '' }}</textarea></label>
+      <label>Mobile number <span class="hint">(optional and private, never shown publicly)</span><input type="tel" name="phone" maxlength="20" autocomplete="tel" value="{{ user.phone or '' }}" placeholder="0917 123 4567"></label>
+      <label>Current password <span class="hint">(only needed if you change your email)</span><span class="pw"><input type="password" name="current" maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <button class="go">Save changes</button>
+    </form></div>
+  <div class="box panel" id="password"><h3>&#128274; Change password</h3>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="password">
+      <label>Current password<span class="pw"><input type="password" name="current" required maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      {% include "pwfields.html" %}
+      <p class="hint" style="margin:0">Other devices will be logged out.</p>
+      <button class="go">Change password</button>
+    </form></div>
+  <div class="box panel"><h3>&#128273; Recovery code</h3>
+    <p class="mut">{{ 'You have a recovery code. Make a new one if you lost it or think someone saw it. The old code will stop working.' if user.recovery
+      else 'A recovery code lets you reset your password from the login page without the admin.' }}</p>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="do" value="recovery">
+      <label>Current password<span class="pw"><input type="password" name="current" required maxlength="100" autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <button class="go">{{ 'Make a new recovery code' if user.recovery else 'Create recovery code' }}</button>
+    </form></div>
+</div>{% endblock %}

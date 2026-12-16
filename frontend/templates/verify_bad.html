@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block t %}Link expired{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Link expired</h1>
+    <p class="mut">This confirmation link is not valid any more. It may be too old, or a newer link was sent. Enter your email and we will send a new one.</p>
+    <form class="f" method="post" action="{{ url_for('resend') }}">{{ csrf() }}
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <button class="go">Send a new link</button>
+    </form>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}

@@ -1,0 +1,13 @@
+{% extends "base.html" %}{% block t %}Resend confirmation{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Resend the confirmation email</h1>
+    <p class="mut">Enter the email you signed up with and we will send a fresh link. Older links stop working.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <button class="go">Send a new link</button>
+    </form>
+    <p class="mut"><a href="{{ url_for('login') }}">&larr; Back to log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}

@@ -1,0 +1,5 @@
+{% extends "base.html" %}{% block t %}{{ code }}{% endblock %}{% block c %}<section class="errpg">
+<div class="orb" aria-hidden="true"><span><img src="{{ url_for('static', filename='ball.png') }}" alt=""></span><s></s></div><p class="eyebrow">Error {{ code }}</p>
+<h1>{{ 'Out of bounds!' if code==404 else name }}</h1><p class="mut">{{ msg }}</p>
+<p class="cta"><a class="btn" href="{{ url_for('home') }}">Back home</a><a class="btn ghost" href="{{ url_for('play') }}">Book a court</a></p>
+{% if code==403 and not user %}<p class="mut"><a href="{{ url_for('login') }}">Log in</a> to continue.</p>{% endif %}</section>{% endblock %}

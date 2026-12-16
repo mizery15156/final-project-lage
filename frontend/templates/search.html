@@ -1,0 +1,23 @@
+{% extends "base.html" %}{% from "vc.html" import vcard, pcard with context %}{% block t %}{{ ('Search: ' ~ s) if s else 'Search' }}{% endblock %}{% block c %}
+<h1>&#128269; Search</h1>
+<form class="bigsearch" method="get" role="search"><input type="search" name="q" value="{{ s }}" maxlength="60" placeholder="Venue, barangay, court, sport, owner or player" aria-label="Search" autofocus><button class="go">Search</button></form>
+{% if res is none %}
+  {% if s %}<p class="fl err">Type at least 2 letters.</p>{% endif %}
+  <p class="mut">Try:</p><div class="tabs">{% for t in ['Basketball', 'Apokon', 'Pickleball', 'Court A', 'Liga'] %}<a href="{{ url_for('search', q=t) }}">{{ t }}</a>{% endfor %}</div>
+  <p class="mut">Looking for courts close to you? <a href="{{ url_for('discover') }}">Open Discoveries &rarr;</a></p>
+{% elif not total %}
+  <div class="box empty"><b>No results for "{{ s }}".</b><br>Check the spelling, try a barangay name, or <a href="{{ url_for('discover') }}">browse Discoveries</a>.</div>
+{% else %}
+  {% set secs = [('venues', '&#127967; Venues'), ('courts', '&#127936; Courts'), ('owners', '&#128273; Venue owners'), ('players', '&#127939; Players'), ('ligas', '&#127942; Ligas')] %}
+  <p class="mut">{{ total }} result{{ '' if total == 1 else 's' }} for "<b>{{ s }}</b>"</p>
+  <div class="tabs">{% for k, label in secs if res[k] %}<a href="#r-{{ k }}">{{ label|safe }} <small>{{ res[k]|length }}</small></a>{% endfor %}</div>
+  {% if res.venues %}<h2 id="r-venues">&#127967; Venues</h2><div class="cards">{% for v in res.venues %}{{ vcard(v) }}{% endfor %}</div>{% endif %}
+  {% if res.courts %}<h2 id="r-courts">&#127936; Courts</h2><div class="list">{% for c in res.courts %}
+    <a class="lrow" href="{{ url_for('venue', id=c.venue_id) }}"><span class="lic sp-{{ c.sport }}">{{ ICON[c.sport] }}</span>
+    <span><b>{{ c.name }}</b> &middot; {{ c.sport }}<br><small>{{ c.vname }} &middot; {{ c.address }}</small></span><b class="price">{{ c.rate|peso }}/hr</b></a>{% endfor %}</div>{% endif %}
+  {% if res.owners %}<h2 id="r-owners">&#128273; Venue owners</h2><div class="cards">{% for u in res.owners %}{{ pcard(u) }}{% endfor %}</div>{% endif %}
+  {% if res.players %}<h2 id="r-players">&#127939; Players</h2><div class="cards">{% for u in res.players %}{{ pcard(u) }}{% endfor %}</div>{% endif %}
+  {% if res.ligas %}<h2 id="r-ligas">&#127942; Ligas</h2><div class="list">{% for l in res.ligas %}
+    <a class="lrow" href="{{ url_for('ligas') }}"><span class="lic sp-{{ l.sport }}">{{ ICON[l.sport] }}</span>
+    <span><b>{{ l.name }}</b><br><small>{{ l.sport }} &middot; {{ l.vname }} &middot; starts {{ l.starts }}</small></span><b class="price">{{ l.fee|peso }}</b></a>{% endfor %}</div>{% endif %}
+{% endif %}{% endblock %}

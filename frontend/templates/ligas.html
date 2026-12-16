@@ -1,0 +1,20 @@
+{% extends "base.html" %}{% block t %}Ligas{% endblock %}{% block c %}
+<div class="vhead sp-Futsal">
+  <span class="big">&#127942;</span><h1>Amateur ligas</h1>
+  <p>Register your team before the slots fill up. {{ ligas|length }} upcoming liga{{ '' if ligas|length == 1 else 's' }}.</p>
+</div>
+<ol class="howliga">
+  <li>Pick a liga below</li>
+  <li>Type your team name</li>
+  <li>Pay the registration fee to claim your spot</li>
+</ol>
+<div class="cards">{% for l in ligas %}<div class="card"><div class="vb sp-{{ l.sport }}">{{ ICON[l.sport] }}</div><span class="when">&#128197; Starts {{ l.starts }}</span>
+<h3>{{ l.name }}</h3><p class="mut">{{ l.sport }} &middot; {{ l.vname }} &middot; starts {{ l.starts }}</p>
+<p>Registration fee <b class="price">{{ l.fee|peso }}</b> &middot; Teams {{ l.taken }}/{{ l.max_teams }}</p><div class="bar"><span style="width:{{ [100, (l.taken * 100 // l.max_teams)]|min }}%"></span></div>
+{% if teams[l.id] %}<details class="teams"><summary>Registered teams ({{ teams[l.id]|length }})</summary>
+  <ol>{% for t in teams[l.id] %}<li>{{ t }}</li>{% endfor %}</ol></details>{% endif %}
+{% if l.taken < l.max_teams %}<p><span class="chip open">{{ l.max_teams - l.taken }} spot{{ '' if l.max_teams - l.taken == 1 else 's' }} left</span></p>{% endif %}
+{% if l.taken>=l.max_teams %}<span class="chip closed">Liga is full</span>{% elif user and user.role=='captain' %}
+<form class="inl" method="post" action="{{ url_for('join_liga', id=l.id) }}">{{ csrf() }}<label>Team name<input name="team" required minlength="2" maxlength="40"></label><button class="go">Register team</button></form>
+{% elif not user %}<a class="btn dark" href="{{ url_for('login') }}">Log in as captain to register</a>{% endif %}</div>
+{% else %}<p class="mut">No upcoming ligas.</p>{% endfor %}</div>{% endblock %}

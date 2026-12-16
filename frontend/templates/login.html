@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% block t %}Log in{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Welcome back</h1>
+    <p class="mut">Log in to book courts, pay deposits and see your history.</p>
+    <form class="f" method="post">{{ csrf() }}
+      <label>Email<input type="email" name="email" required autocomplete="email" placeholder="you@email.com"></label>
+      <label>Password<span class="pw"><input type="password" name="password" required autocomplete="current-password"><button type="button" class="pwb" aria-pressed="false">Show</button></span></label>
+      <p class="formlinks"><a href="{{ url_for('resend') }}">Resend confirmation email</a><a href="{{ url_for('forgot') }}">Forgot password?</a></p>
+      <button class="go">Log in</button>
+    </form>
+    <p class="mut">No account? <a href="{{ url_for('register') }}">Sign up</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}

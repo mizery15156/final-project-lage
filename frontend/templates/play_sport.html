@@ -1,0 +1,19 @@
+{% extends "base.html" %}{% block t %}Book {{ sport }}{% endblock %}{% block c %}
+{% with step=2 %}{% include "steps.html" %}{% endwith %}
+<div class="vhead sp-{{ sport }}"><span class="big">{{ ICON[sport] }}</span><h1>{{ sport }} courts</h1><p>Step 2 of 3 &middot; pick a day, then click a time to reserve it.</p></div>
+{% if not user %}<p class="box">&#128274; <a href="{{ url_for('login', next=request.full_path) }}">Log in</a> or <a href="{{ url_for('register') }}">sign up as a Team Captain</a> to book. You can browse times first.</p>
+{% elif user.role!='captain' %}<p class="box">You are logged in as a <b>{{ user.role }}</b>. Only <b>Team Captain</b> accounts can book courts. Sign up with another email as a Team Captain.</p>{% endif %}
+<div class="tabs">{% for d in days %}<a class="{{ 'on' if d.iso==day }}" href="{{ url_for('play_sport', sport=sport, day=d.iso) }}">{{ d.label }}</a>{% endfor %}</div>
+<form class="row" method="get"><label>Other date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go sm">Go</button></form>
+{% for o in out %}<div class="box"><h2 style="margin-top:0">{{ o.v.name }}</h2><p class="mut">&#128205; {{ o.v.address }} &middot; {{ hrs(o.v.open_h, o.v.close_h) }}</p>
+{% for k in o.courts %}<h3>{{ ICON[sport] }} {{ k.c.name }} <small>&middot; {{ k.c.rate|peso }}/hr &middot; deposit {{ ((k.c.rate*DEPOSIT+50)//100)|peso }}</small></h3>
+{% if k.slots %}{% for part, lo_h, hi_h in [('&#127749; Morning', 0, 12), ('&#9728;&#65039; Afternoon', 12, 17), ('&#127769; Evening', 17, 24)] %}
+{% set ps = k.slots|selectattr('hour', 'ge', lo_h)|selectattr('hour', 'lt', hi_h)|list %}{% if ps %}
+<p class="part">{{ part|safe }}</p><div class="slots">{% for s in ps %}{% if s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><button class="chip open" title="Reserve {{ hl(s.hour) }}">{{ hl(s.hour) }}</button></form>
+{% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">{{ hl(s.hour) }}</a>
+{% elif s.status=='open' %}<span class="chip open">{{ hl(s.hour) }}</span>{% else %}<span class="chip {{ s.status }}" title="{{ s.status|capitalize }}">{{ hl(s.hour) }}</span>{% endif %}{% endfor %}</div>
+{% endif %}{% endfor %}
+{% if not k.free %}<p class="mut">Fully booked for this day. Try another date.</p>{% endif %}{% else %}<p class="mut">No more times left today. Try another date.</p>{% endif %}{% endfor %}</div>
+{% else %}<p class="box mut">No {{ sport }} courts have been added yet. Venue owners can add them from their dashboard.</p>{% endfor %}
+<p class="mut">Green = open, yellow = someone is paying, grey = booked. A {{ DEPOSIT }}% non-refundable deposit confirms your slot, held for {{ HOLD }} minutes while you pay.</p>
+<p><a href="{{ url_for('play') }}">&larr; Choose a different sport</a></p>{% endblock %}

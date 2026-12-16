@@ -1,0 +1,31 @@
+{% extends "base.html" %}{% from "vc.html" import vcard with context %}{% block t %}Discoveries{% endblock %}{% block c %}
+<div class="vhead sp-Badminton"><span class="big">&#129517;</span><h1>Discoveries</h1><p>Courts near you, what's popular this month, and the newest venues in town.</p></div>
+<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('discover', r=rad, **keep) }}">&#10024; All sports</a>
+{% for s in SPORTS %}<a class="{{ 'on' if s == sport }}" href="{{ url_for('discover', sport=s, r=rad, **keep) }}">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
+
+<h2 id="near">&#128205; Near you</h2>
+{% if near is none %}
+<div class="box geo"><div><h3>Find {{ sport|lower if sport else '' }} courts close to you</h3>
+  <p class="mut">Allow location and we'll sort venues by distance. Your location is only used for this search and is never saved.</p>
+  <p id="geo-msg" class="hint" role="status"></p></div>
+  <button type="button" class="btn big" data-geo="go">&#128205; Use my location</button></div>
+<p class="mut">Rather not share it? <a href="{{ url_for('search') }}">Search by barangay or venue name</a>.</p>
+<form class="row" method="get">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
+<label>Or choose your barangay<select name="brgy">{% for b in BARANGAYS %}<option>{{ b }}</option>{% endfor %}</select></label><button class="go sm">Show venues</button></form>
+{% else %}
+<div class="row"><span class="mut">Within</span>{% for k in (5, 10, 25, 50) %}<a class="chip {{ 'open' if k == rad else 'booked' }}" href="{{ url_for('discover', sport=sport, r=k, **keep) }}#near">{{ k }} km</a>{% endfor %}
+  <button type="button" class="btn ghost sm" data-geo="go">&#8635; Update my location</button></div><p id="geo-msg" class="hint" role="status"></p>
+{% if far %}<p class="box tip">No venues within {{ rad }} km. Here are the closest ones instead.</p>{% endif %}
+<div class="cards">{% for v in near %}{{ vcard(v, ('%.1f km away' % v.km) if v.km >= 1 else ('%d m away' % (v.km * 1000))) }}
+{% else %}<p class="mut">No venues have added their location yet. Check back soon!</p>{% endfor %}</div>
+{% endif %}
+
+<h2>&#128293; Popular this month</h2>
+<div class="cards">{% for v in popular %}{{ vcard(v, '#%d · %d booking%s' % (loop.index, v.nbk, '' if v.nbk == 1 else 's')) }}
+{% else %}<p class="mut">No bookings in the last 30 days yet. <a href="{{ url_for('play') }}">Be the first to book!</a></p>{% endfor %}</div>
+
+{% if seen %}<h2>&#128338; Recently viewed</h2><div class="cards">{% for v in seen %}{{ vcard(v) }}{% endfor %}</div>{% endif %}
+
+<h2>&#10024; New on PlayCourt</h2>
+<div class="cards">{% for v in newest %}{{ vcard(v, 'New' if loop.index <= 3 else '') }}{% else %}<p class="mut">No venues listed yet.</p>{% endfor %}</div>
+{% endblock %}

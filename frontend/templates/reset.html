@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block t %}Reset password{% endblock %}{% block c %}
+<div class="auth"><div class="auth-main">
+{% if r %}
+  <h1>Choose a new password</h1>
+  <p class="mut">Resetting the password for <b>{{ r.email }}</b>. This link works only once.</p>
+  <form class="f" method="post">{{ csrf() }}{% include "pwfields.html" %}<button class="go">Save new password</button></form>
+{% else %}
+  <h1>Link expired</h1>
+  <p class="mut">This reset link was already used or has expired. Ask the PlayCourt admin for a new one,
+    or use your <a href="{{ url_for('forgot') }}">recovery code</a>.</p>
+{% endif %}
+</div>{% include "auth_side.html" %}</div>{% endblock %}

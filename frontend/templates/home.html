@@ -1,0 +1,44 @@
+{% extends "base.html" %}{% block c %}
+<section class="hero"><div class="hero-in"><span class="eyebrow"><i></i> Tagum City &middot; live court calendars</span>
+<h1>Book the court.<br><em>Own the game.</em></h1>
+<p>Reserve basketball, badminton, futsal and pickleball courts in seconds and register your team in local ligas. Live calendars, instant slot lock, zero double bookings.</p>
+<div class="cta"><a class="btn big pulse" href="{{ url_for('play') }}">Book a court now</a><a class="btn ghost big" href="{{ url_for('ligas') }}">Browse ligas &rarr;</a></div>
+<ul class="pills"><li>&#9889; Slot locks instantly</li><li>&#128274; No double bookings</li><li>&#128184; Just a {{ DEPOSIT }}% deposit</li></ul></div>
+<div class="orb" aria-hidden="true"><span><img src="{{ url_for('static', filename='ball.png') }}" alt=""></span><s></s></div></section>
+<div class="marq" aria-hidden="true"><div>{% for i in range(4) %}{% for s in SPORTS %}<span>{{ ICON[s] }} {{ s|upper }}</span>{% endfor %}<span>&#127942; LIGAS</span><span>&#128197; LIVE CALENDARS</span>{% endfor %}</div></div>
+<div class="stats"><div class="box stat"><b>{{ stats.venues }}</b><small>Venues</small></div><div class="box stat"><b>{{ stats.courts }}</b><small>Courts</small></div><div class="box stat"><b>{{ stats.ligas }}</b><small>Upcoming ligas</small></div><div class="box stat"><b>{{ HOLD }} min</b><small>Slot hold while you pay</small></div></div>
+<h2>How it works</h2><div class="steps"><div class="card"><span class="num">1</span><h3>Pick a court</h3><p class="mut">Filter by sport and check the live calendar.</p></div>
+<div class="card"><span class="num">2</span><h3>Lock your slot</h3><p class="mut">Pay a {{ DEPOSIT }}% deposit within {{ HOLD }} minutes and it is yours.</p></div>
+<div class="card"><span class="num">3</span><h3>Play!</h3><p class="mut">You and the venue owner both get a confirmation.</p></div></div>
+<h2 id="venues">Find a venue</h2>
+<div class="tabs"><a class="{{ 'on' if not sport }}" href="{{ url_for('home') }}#venues">&#10024; All</a>{% for s in SPORTS %}<a class="{{ 'on' if s==sport }}" href="{{ url_for('home', sport=s) }}#venues">{{ ICON[s] }} {{ s }}</a>{% endfor %}</div>
+<form class="row search" method="get" action="{{ url_for('home') }}#venues">{% if sport %}<input type="hidden" name="sport" value="{{ sport }}">{% endif %}
+  <label>Venue or barangay<input type="search" name="q" value="{{ find }}" maxlength="60" placeholder="e.g. Apokon, Visayan Village"></label>
+  <label>Max price per hour (PHP)<input type="number" name="max" min="1" value="{{ mx or '' }}" placeholder="Any"></label>
+  <button class="go">Search</button>{% if find or mx %}<a href="{{ url_for('home', sport=sport) }}#venues">Clear</a>{% endif %}
+</form>
+<p><button type="button" class="btn ghost sm" data-geo="go" data-hash="#venues">&#128205; Sort by nearest</button> <span id="geo-msg" class="hint" role="status"></span></p>
+<div class="cards">{% for v in venues %}<a class="card" href="{{ url_for('venue', id=v.id) }}"><div class="vb sp-{{ v.sports.split(',')[0] }}">{% for s in v.sports.split(',') %}<span>{{ ICON[s] }}</span>{% endfor %}</div><h3>{{ v.name }}</h3>{% if v.km is defined and v.km is not none %}<p class="price">{{ ('%.1f km away' % v.km) if v.km >= 1 else ('%d m away' % (v.km * 1000)) }}</p>{% endif %}<p class="mut">&#128205; {{ v.address }}</p>{% if v.nrev %}<p class="rate"><span class="stars" role="img" aria-label="{{ v.rating }} out of 5 stars">{{ v.rating|stars }}</span> <b>{{ v.rating }}</b> <small>({{ v.nrev }})</small></p>{% endif %}<p>{{ v.sports.replace(',', ' / ') }}</p><p><b class="price">from {{ v.low|peso }}/hr</b> &middot; {{ hrs(v.open_h, v.close_h) }}</p></a>
+{% else %}<p class="mut">{{ 'No venues match your search. Try another barangay or a higher price.' if find or mx else 'No venues listed yet.' }}</p>{% endfor %}</div>
+<section class="owner-cta box">
+  <div>
+    <h2>Own a court in Tagum?</h2>
+    <p class="mut">List your venue, set your hourly rates and opening hours, and stop answering
+      &ldquo;available pa ba?&rdquo; texts. Deposits are collected for you and paid out by the admin.</p>
+  </div>
+  {% if not user %}<a class="btn big" href="{{ url_for('register') }}">List your venue</a>
+  {% elif user.role == 'owner' %}<a class="btn big" href="{{ url_for('dash') }}">Go to my venues</a>{% endif %}
+</section>
+<h2>Questions</h2>
+<div class="faq">
+  <details><summary>How much is the deposit?</summary>
+    <p>{{ DEPOSIT }}% of the court's hourly rate. It already includes the {{ FEE }}% PlayCourt service fee.</p></details>
+  <details><summary>What happens if I don't pay right away?</summary>
+    <p>Your slot is held for {{ HOLD }} minutes. If you don't pay in that time, it goes back on the calendar for other teams.</p></details>
+  <details><summary>Can I get my deposit back?</summary>
+    <p>No. Deposits are non-refundable. Rescheduling is arranged directly with the venue owner.</p></details>
+  <details><summary>How do ligas work?</summary>
+    <p>Venue owners open a liga with a fee and a team limit. Team captains register their team and pay the fee to claim a spot.</p></details>
+  <details><summary>Is the GCash payment real?</summary>
+    <p>Not yet. Payments run in sandbox (test) mode, so no real money is charged.</p></details>
+</div>{% endblock %}

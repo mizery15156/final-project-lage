@@ -1,0 +1,22 @@
+{% extends "base.html" %}{% block t %}Forgot password{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Forgot your password?</h1>
+    <p class="mut">We can email you a link to choose a new one.</p>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="mode" value="link">
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <button class="go">Email me a reset link</button>
+    </form>
+    <details class="teams" style="margin-top:1rem"><summary>Use my recovery code instead</summary>
+    <form class="f" method="post">{{ csrf() }}<input type="hidden" name="mode" value="code">
+      <label>Email<input type="email" name="email" required maxlength="120" autocomplete="email" placeholder="you@email.com"></label>
+      <label>Recovery code<input name="code" required maxlength="30" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX" style="text-transform:uppercase;letter-spacing:.1em"></label>
+      {% include "pwfields.html" %}
+      <button class="go">Reset password</button>
+    </form></details>
+    <div class="box tip"><b>No email and no recovery code?</b> Ask the PlayCourt admin to send you a one-time reset link.
+      After you log in, you can make a recovery code from <b>My profile</b>.</div>
+    <p class="mut"><a href="{{ url_for('login') }}">&larr; Back to log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}

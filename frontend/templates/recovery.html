@@ -1,0 +1,14 @@
+{% extends "base.html" %}{% block t %}Your recovery code{% endblock %}{% block c %}
+<section class="done-pg">
+  <p class="tick" aria-hidden="true">&#128273;</p>
+  <h1>Save your recovery code</h1>
+  <p class="mut">If you ever forget your password, this code lets you reset it. <b>It is shown only once.</b>
+    Write it down, screenshot it, or keep it in your notes.</p>
+  <div class="box receipt">
+    <p class="code">{{ code }}</p>
+    <p class="cta" style="margin:0;justify-content:center"><button type="button" class="btn sm" data-copy="{{ code }}">Copy</button></p>
+  </div>
+  <p class="mut">Using the code makes a new one, so each code only works once.</p>
+  <p class="cta">{% if user %}<a class="btn" href="{{ url_for('profile') }}">I saved it, back to my profile</a>
+  {% else %}<a class="btn" href="{{ url_for('login') }}">I saved it, log in</a>{% endif %}</p>
+</section>{% endblock %}

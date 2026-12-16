@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block t %}Check your email{% endblock %}{% block c %}
+<div class="auth">
+  <div class="auth-main">
+    <h1>Check your email</h1>
+    {% if failed %}<p class="mut">We could not send the confirmation email to <b>{{ email }}</b> just now. Check that the address is right, then press <b>Send a new link</b>.</p>
+    {% else %}<p class="mut">A confirmation link is on its way to <b>{{ email }}</b>. Open it to activate your account. The link works for {{ hours }} hours.</p>{% endif %}
+    <p class="mut">Nothing yet? Look in your spam or promotions folder.</p>
+    <form method="post" action="{{ url_for('resend') }}">{{ csrf() }}<input type="hidden" name="email" value="{{ email }}"><button class="btn ghost sm">Send a new link</button></form>
+    <p class="mut" style="margin-top:1rem"><a href="{{ url_for('register') }}">Use a different email</a> &middot; <a href="{{ url_for('login') }}">Back to log in</a></p>
+  </div>
+  {% include "auth_side.html" %}
+</div>{% endblock %}

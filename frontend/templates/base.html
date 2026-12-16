@@ -1,0 +1,40 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#060a13">
+<title>{% block t %}PlayCourt{% endblock %} | PlayCourt</title><link rel="stylesheet" href="{{ asset('css/style.css') }}"></head><body>
+<a class="skip" href="#main">Skip to content</a>
+{% set ep = request.endpoint %}
+<header><a class="brand" href="{{ url_for('home') }}"><i>&#127936;</i> Play<b>Court</b></a>
+<form class="hsearch" method="get" action="{{ url_for('search') }}" role="search"><span aria-hidden="true">&#128269;</span>
+  <input type="search" name="q" maxlength="60" value="{{ request.args.get('q', '') if ep == 'search' else '' }}" placeholder="Search venues, courts, owners, players" aria-label="Search PlayCourt"></form>
+<div class="hdr-r">
+  <a class="iconbtn show-sm" href="{{ url_for('search') }}" aria-label="Search">&#128269;</a>
+  {% if not user %}<a class="btn sm hide-xs" href="{{ url_for('register') }}">Sign up</a>{% endif %}
+  <details class="dd">
+    <summary aria-label="Menu"><span class="burger" aria-hidden="true"><i></i><i></i><i></i></span><span class="mlabel">Menu</span></summary>
+    <div class="dd-panel">
+      <a class="{{ 'on' if ep in ('play','play_sport') }}" href="{{ url_for('play') }}"><span>&#128197;</span> Book a court</a>
+      <a class="{{ 'on' if ep == 'discover' }}" href="{{ url_for('discover') }}"><span>&#129517;</span> Discoveries <small class="new">near you</small></a>
+      <a class="{{ 'on' if ep == 'search' }}" href="{{ url_for('search') }}"><span>&#128269;</span> Search</a>
+      <a class="{{ 'on' if ep in ('home','venue') }}" href="{{ url_for('home') }}#venues"><span>&#127967;</span> Venues</a>
+      <a class="{{ 'on' if ep == 'ligas' }}" href="{{ url_for('ligas') }}"><span>&#127942;</span> Ligas</a>
+      {% if user %}<hr><a class="{{ 'on' if ep == 'dash' }}" href="{{ url_for('dash') }}"><span>&#128202;</span> {{ 'Admin dashboard' if user.role=='admin' else 'Dashboard' }}</a>
+      {% else %}<hr><a class="{{ 'on' if ep == 'login' }}" href="{{ url_for('login') }}"><span>&#128273;</span> Log in</a>
+      <a class="{{ 'on' if ep == 'register' }}" href="{{ url_for('register') }}"><span>&#10024;</span> Sign up</a>{% endif %}
+    </div>
+  </details>
+  {% if user %}<details class="dd prof">
+    <summary aria-label="Profile menu">{{ av(user) }}<span class="pname">{{ user.name.split()[0] }}</span><span class="caret" aria-hidden="true">&#9662;</span></summary>
+    <div class="dd-panel">
+      <div class="pmeta"><b>{{ user.name }}</b><small>{{ user.email }}</small><span><span class="chip role-{{ user.role }}">{{ user.role|capitalize }}</span></span></div><hr>
+      <a class="{{ 'on' if ep == 'profile' }}" href="{{ url_for('profile') }}"><span>&#9999;&#65039;</span> Edit profile</a>
+      <a class="{{ 'on' if ep == 'person' }}" href="{{ url_for('person', id=user.id) }}"><span>&#128100;</span> View my public profile</a>
+      <a href="{{ url_for('profile') }}#password"><span>&#128274;</span> Change password</a>
+      <a class="{{ 'on' if ep == 'dash' }}" href="{{ url_for('dash') }}"><span>&#128202;</span> Dashboard</a><hr>
+      <form method="post" action="{{ url_for('logout') }}">{{ csrf() }}<button class="danger"><span>&#128682;</span> Log out</button></form>
+    </div>
+  </details>{% endif %}
+</div></header>
+<main id="main">{% for c,m in get_flashed_messages(with_categories=true) %}<p class="fl {{ c }}" role="status">{{ m }}</p>{% endfor %}{% block c %}{% endblock %}</main>
+<footer><nav class="fnav"><a href="{{ url_for('play') }}">Book a court</a><a href="{{ url_for('home') }}#venues">Venues</a>
+<a href="{{ url_for('ligas') }}">Ligas</a>{% if not user %}<a href="{{ url_for('register') }}">List your venue</a>{% endif %}</nav>
+<p>&#127942; PlayCourt &middot; Tagum City &middot; Payments run in sandbox (test) mode &middot; Deposits are non-refundable</p>
+<p class="fsm">IT Elective 2 final project &middot; Built with Flask and MySQL</p></footer><script src="{{ asset('js/main.js') }}"></script></body></html>

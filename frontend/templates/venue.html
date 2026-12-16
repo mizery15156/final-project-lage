@@ -1,0 +1,79 @@
+{% extends "base.html" %}{% block t %}{{ v.name }}{% endblock %}{% block c %}
+<div class="vhead sp-{{ courts[0].sport if courts else 'Basketball' }}"><span class="big">{% for c in courts[:2] %}{{ ICON[c.sport] }}{% endfor %}</span><h1>{{ v.name }}</h1><p>&#128205; {{ v.address }} &middot; {{ hrs(v.open_h, v.close_h) }}{% if mine %} &middot; <b>You own this venue</b>{% endif %}</p>
+{% if owner and owner.active %}<p class="vowner"><a href="{{ url_for('person', id=owner.id) }}">{{ av(owner) }} Managed by {{ owner.name }}</a>
+{% if v.lat is not none %}<a href="https://www.google.com/maps/dir/?api=1&amp;destination={{ v.lat }},{{ v.lng }}" target="_blank" rel="noopener">&#129517; Directions</a>{% endif %}</p>{% endif %}</div>
+<p class="rate-sum">{% if rating.n %}<span class="stars" role="img" aria-label="{{ rating.avg }} out of 5 stars">{{ rating.avg|stars }}</span> <b>{{ rating.avg }}</b> <a href="#reviews">{{ rating.n }} review{{ '' if rating.n == 1 else 's' }}</a>{% else %}<a href="#reviews">No reviews yet</a>{% endif %}</p>
+<form class="row" method="get">{% if prev %}<a class="btn ghost sm" href="?day={{ prev }}">&larr; Previous day</a>{% endif %}
+<label>Date<input type="date" name="day" value="{{ day }}" min="{{ lo }}" max="{{ hi }}"></label><button class="go">Show calendar</button>
+{% if next %}<a class="btn ghost sm" href="?day={{ next }}">Next day &rarr;</a>{% endif %}</form>
+<ul class="legend">
+  <li><span class="chip open">Open</span> free to book</li>
+  <li><span class="chip pending">Pending</span> someone is paying</li>
+  <li><span class="chip booked">Booked</span> taken</li>
+  <li><span class="chip closed">Closed</span> not available</li>
+</ul>
+{% if mine %}<p class="box tip">&#128161; Tap an <b>Open</b> slot to close it (for repairs or private games), and a <b>Closed</b> slot to open it again.</p>
+{% elif user and user.role == 'captain' %}<p class="box tip">&#128161; Tap <b>Book</b> on a free hour. You will have {{ HOLD }} minutes to pay the deposit.</p>{% endif %}
+{% if not courts %}<p class="box">No courts yet.</p>{% else %}<div class="scroll"><table class="grid"><tr><th>Time</th>{% for c in courts %}<th>{{ ICON[c.sport] }} {{ c.name }}<small>{{ c.sport }} &middot; {{ c.rate|peso }}/hr</small></th>{% endfor %}</tr>
+{% for h in hours %}<tr><th>{{ hl(h) }}</th>{% for c in courts %}{% set s = grid[c.id][h] %}<td>
+{% if s.past %}<span class="chip past">Past</span>
+{% elif mine and s.status in ('open','closed') %}<form method="post" action="{{ url_for('toggle_slot', id=s.id) }}">{{ csrf() }}<button class="chip {{ s.status }}" title="Click to {{ 'close' if s.status=='open' else 'open' }}">{{ s.status|capitalize }}</button></form>
+{% elif s.status=='open' and user and user.role=='captain' %}<form method="post" action="{{ url_for('book') }}">{{ csrf() }}<input type="hidden" name="slot_id" value="{{ s.id }}"><button class="chip open">Book</button></form>
+{% elif s.status=='open' and not user %}<a class="chip open" href="{{ url_for('login', next=request.full_path) }}">Log in to book</a>
+{% else %}<span class="chip {{ s.status }}">{{ s.status|capitalize }}</span>{% endif %}</td>{% endfor %}</tr>{% endfor %}</table></div>
+<p class="mut">Deposit to reserve a slot: {{ DEPOSIT }}% of the hourly rate (non-refundable). A pending slot is held for {{ HOLD }} minutes.</p>{% endif %}
+{% if courts and (mine or photos) %}<div class="box panel" id="photos"><h3>&#128247; Court photos</h3>
+{% if mine %}<p class="mut">Players see these on your venue page. Up to {{ MAX_PHOTOS }} per court.</p><p id="court-photo-msg" class="hint" role="status"></p>{% endif %}
+{% for c in courts %}{% set list = photos.get(c.id, []) %}{% if mine or list %}<h4>{{ ICON[c.sport] }} {{ c.name }}</h4>
+<div class="gallery">{% for p in list %}<figure><a href="{{ url_for('static', filename='uploads/courts/' ~ p.file) }}" target="_blank"><img src="{{ url_for('static', filename='uploads/courts/' ~ p.file) }}" alt="Photo of {{ c.name }}" loading="lazy"></a>
+{% if mine %}<form method="post" action="{{ url_for('delete_photo', id=p.id) }}">{{ csrf() }}<button class="btn warn sm">Remove</button></form>{% endif %}</figure>{% endfor %}</div>
+{% if mine and list|length < MAX_PHOTOS %}<form method="post" action="{{ url_for('add_photo', id=c.id) }}">{{ csrf() }}<input type="hidden" name="photo">
+<label class="btn ghost sm filebtn">Add a photo<input type="file" class="court-photo" accept="image/*"></label></form>{% endif %}{% endif %}{% endfor %}
+</div>{% endif %}
+<h2 id="reviews">&#11088; Reviews</h2>
+{% if rating.n %}<p class="rate-sum"><span class="stars" role="img" aria-label="{{ rating.avg }} out of 5 stars">{{ rating.avg|stars }}</span> <b>{{ rating.avg }}</b> <span class="mut">from {{ rating.n }} review{{ '' if rating.n == 1 else 's' }}</span></p>{% endif %}
+{% if can_review %}<div class="box panel"><h3>{{ 'Update your review' if my_review else 'Rate this venue' }}</h3>
+<form class="f" method="post" action="{{ url_for('review_venue', id=v.id) }}">{{ csrf() }}
+<label>Your rating<select name="stars" required>{% for n, word in [(5, 'Excellent'), (4, 'Good'), (3, 'Okay'), (2, 'Poor'), (1, 'Terrible')] %}<option value="{{ n }}"{{ ' selected' if my_review and my_review.stars == n }}>{{ n }} of 5 &middot; {{ word }}</option>{% endfor %}</select></label>
+<label>Comment <span class="hint">(optional, up to {{ review_max }} characters)</span><textarea name="body" maxlength="{{ review_max }}" rows="3" placeholder="How were the court, the lights and the staff?">{{ my_review.body if my_review and my_review.body else '' }}</textarea></label>
+<button class="go">{{ 'Update review' if my_review else 'Post review' }}</button></form></div>
+{% elif user and user.role == 'captain' %}<p class="box tip">&#128161; You can review this venue after you have played here. Book a court, then come back once your game has started.</p>
+{% elif not user %}<p class="box tip">&#128161; <a href="{{ url_for('login', next=request.full_path) }}">Log in</a> as a team captain who has played here to leave a review.</p>{% endif %}
+{% for r in reviews %}<div class="box rv"><div class="rv-h"><a href="{{ url_for('person', id=r.user_id) }}">{{ r.name }}</a><span class="stars" role="img" aria-label="{{ r.stars }} out of 5 stars">{{ r.stars|stars }}</span><small>{{ r.created[:10] }}</small></div>
+{% if r.body %}<p class="rv-body">{{ r.body }}</p>{% endif %}
+{% if user and (user.id == r.user_id or user.role == 'admin') %}<form method="post" action="{{ url_for('delete_review', id=r.id) }}">{{ csrf() }}<button class="btn warn sm">Delete review</button></form>{% endif %}</div>
+{% else %}<p class="mut">No reviews yet.</p>{% endfor %}
+{% if mine %}<div class="box panel"><h3>&#9999;&#65039; Edit venue and courts</h3>
+<form class="inl" method="post" action="{{ url_for('edit_venue', id=v.id) }}">{{ csrf() }}
+<label>Venue name<input name="name" required maxlength="80" value="{{ v.name }}"></label>
+<label>Address<input name="address" required maxlength="160" value="{{ v.address }}"></label>
+<label>Opens<select name="open_h">{% for h, t in HOURS_OPEN %}<option value="{{ h }}"{{ ' selected' if h == v.open_h }}>{{ t }}</option>{% endfor %}</select></label>
+<label>Closes<select name="close_h">{% for h, t in HOURS_CLOSE %}<option value="{{ h }}"{{ ' selected' if h == v.close_h }}>{{ t }}</option>{% endfor %}</select></label>
+<button class="go">Save venue</button></form>
+{% for c in courts %}<p class="part">{{ ICON[c.sport] }} {{ c.name }}</p>
+<form class="inl" method="post" action="{{ url_for('edit_court', id=c.id) }}">{{ csrf() }}
+<label>Name<input name="name" required maxlength="40" value="{{ c.name }}"></label>
+<label>Sport<select name="sport">{% for s in SPORTS %}<option{{ ' selected' if s == c.sport }}>{{ s }}</option>{% endfor %}</select></label>
+<label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" value="{{ '%.2f' % (c.rate / 100) }}"></label>
+<button class="go sm">Save court</button></form>
+<form class="inl" method="post" action="{{ url_for('delete_court', id=c.id) }}">{{ csrf() }}
+<label><input type="checkbox" name="confirm" value="1" required> Yes, delete {{ c.name }}</label><button class="btn warn sm">Delete court</button></form>
+{% endfor %}</div>{% endif %}
+{% if mine %}<div class="box panel">
+<h3>&#10133; Add a court</h3>
+<p class="mut">Each court gets its own column on the calendar above.</p>
+<form class="inl" method="post" action="{{ url_for('add_court') }}">{{ csrf() }}<input type="hidden" name="venue_id" value="{{ v.id }}">
+<label>Name<input name="name" required maxlength="40" placeholder="Court 1"></label><label>Sport<select name="sport">{% for s in SPORTS %}<option>{{ s }}</option>{% endfor %}</select></label>
+<label>Rate per hour (PHP)<input name="rate" required inputmode="decimal" placeholder="500"></label><button class="go">Add court</button></form>
+</div>
+<div class="box panel"><h3>&#128205; Venue location</h3>
+<p class="mut">{{ 'Saved. Players near this spot will see your venue under Discoveries &rarr; Near you.'|safe if v.lat is not none
+  else 'Not set yet. Add it so nearby players find your venue in Discoveries. Easiest: stand at the venue and press the button.' }}</p>
+<form class="inl" method="post" action="{{ url_for('venue_location', id=v.id) }}">{{ csrf() }}
+<label>Paste a Google Maps link<input name="maplink" maxlength="300" placeholder="https://www.google.com/maps/@7.4478,125.8078,17z"></label>
+<label>Latitude<input id="lat" name="lat" inputmode="decimal" value="{{ v.lat if v.lat is not none else '' }}" placeholder="7.4478"></label>
+<label>Longitude<input id="lng" name="lng" inputmode="decimal" value="{{ v.lng if v.lng is not none else '' }}" placeholder="125.8078"></label>
+<button type="button" class="btn ghost" data-geo="fill">&#128205; Use my current location</button><button class="go">Save location</button></form>
+<p id="geo-msg" class="hint" role="status">Tip: in Google Maps, long-press your venue and copy the two numbers shown.</p>
+{% if v.lat is not none %}<form method="post" action="{{ url_for('venue_location', id=v.id) }}">{{ csrf() }}<input type="hidden" name="clear" value="1"><button class="btn warn sm">Remove location</button></form>{% endif %}
+</div>{% endif %}{% endblock %}
