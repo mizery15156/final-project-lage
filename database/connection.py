@@ -23,14 +23,13 @@ class Result:
         self.rows = []
         for values in (cur.fetchall() if cols else []):
             row = Row()
-            for c, v in zip(cols, values): row.setdefault(c, v)   # first column wins on duplicate names
+            for c, v in zip(cols, values): row.setdefault(c, v)  
             self.rows.append(row)
     def fetchall(self): return self.rows
     def fetchone(self): return self.rows[0] if self.rows else None
     def __iter__(self): return iter(self.rows)
 
-def _number(s): return float(s) if "." in s else int(s)   # SUM()/AVG() would otherwise return Decimal
-
+def _number(s): return float(s) if "." in s else int(s)   
 class Connection:
     def __init__(self, database=True):
         env = os.environ.get
@@ -39,7 +38,7 @@ class Connection:
             host=env("MYSQL_HOST", "127.0.0.1"), port=int(env("MYSQL_PORT", "3306")),
             user=env("MYSQL_USER", "root"), password=env("MYSQL_PASSWORD", ""),
             database=name() if database else None, charset="utf8mb4", autocommit=True, conv=conv,
-            client_flag=CLIENT.FOUND_ROWS,   # rowcount = rows matched, even if unchanged
+            client_flag=CLIENT.FOUND_ROWS, 
             ssl={"ssl": {}} if env("MYSQL_SSL") == "1" else None,
             init_command="SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
     def execute(self, sql, args=()):
@@ -48,7 +47,7 @@ class Connection:
             cur.execute(sql, tuple(args))
             return Result(cur)
     def begin(self):
-        # one writer at a time, so two people cannot take the same slot or the last liga place
+       
         if self.execute("SELECT GET_LOCK(?, 15)", (name() + "_write",)).fetchone()[0] != 1:
             raise OperationalError("database busy")
         self.raw.begin()

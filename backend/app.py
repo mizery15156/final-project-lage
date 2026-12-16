@@ -1,12 +1,3 @@
-"""PlayCourt: Local Sports Venue & Liga Booking (Flask + SQLite).
-
-Run:  pip install flask   ->   python app.py [--demo]   ->   http://127.0.0.1:5000
-Admin login is created on first run (see console). Set PLAYCOURT_ADMIN_PASSWORD to choose it.
-Env: MYSQL_HOST, MYSQL_PORT, MYSQL_USER, MYSQL_PASSWORD, MYSQL_DATABASE, MYSQL_SSL, PLAYCOURT_FEE_PCT (3-5, default 4), SECRET_KEY, PLAYCOURT_TZ_HOURS (default 8 = Philippines),
-     PLAYCOURT_HTTPS=1 (secure cookies), HOST, PORT.
-Email (sign-up confirmation link + password reset link): MAIL_FROM, BREVO_API_KEY (or SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS),
-     PLAYCOURT_BASE_URL = your public address, e.g. https://playcourt.onrender.com (links in emails are built from it, never from the Host header).
-"""
 import base64, hashlib, json, os, re, secrets, smtplib, ssl, sys, urllib.request
 from email.message import EmailMessage
 from urllib.parse import urlsplit
@@ -27,21 +18,21 @@ def _pct():
     try: p = float(os.environ.get("PLAYCOURT_FEE_PCT", "4"))
     except ValueError: p = 4.0
     return 4.0 if p != p else min(5.0, max(3.0, p))
-FEE_PCT = _pct()  # platform fee, 3-5%
-TZ = timezone(timedelta(hours=float(os.environ.get("PLAYCOURT_TZ_HOURS", "8"))))  # server clock may be UTC; venues are in PH time
-MAX_HOLDS = 3      # unpaid reservations one captain may hold at once (stops slot hoarding)
-DEPOSIT_PCT = 50   # non-refundable deposit = 50% of the slot rate
-HOLD_MIN = 10      # minutes a pending slot stays locked
+FEE_PCT = _pct()  
+TZ = timezone(timedelta(hours=float(os.environ.get("PLAYCOURT_TZ_HOURS", "8"))))  
+MAX_HOLDS = 3      
+DEPOSIT_PCT = 50 
+HOLD_MIN = 10      
 SPORTS = ["Basketball", "Badminton", "Futsal", "Pickleball"]
 TS = "%Y-%m-%d %H:%M:%S"
 ICON = {"Basketball": "\U0001F3C0", "Badminton": "\U0001F3F8", "Futsal": "\u26BD", "Pickleball": "\U0001F3D3"}
 
-# Barangay centers for the "no GPS" fallback. Add more: copy each barangay's lat/lng from Google Maps.
+
 BARANGAYS = {"Tagum City center": (7.4478, 125.8078)}
 
 
 
-# ---------------------------------------------------------------- helpers
+
 def local_now(): return datetime.now(TZ).replace(tzinfo=None)
 def today(): return local_now().date()
 def now(): return local_now().strftime(TS)
@@ -50,15 +41,14 @@ def hl(h):
     h = h % 24 if h != 24 else 0
     return "%d:00 %s" % (h % 12 or 12, "AM" if h < 12 else "PM")
 def hlabel(h):
-    """Dropdown text: 0 = 12:00 AM (midnight), 12 = 12:00 PM (noon), 24 = 12:00 AM at the end of the day."""
     return hl(h) + (" (midnight)" if h == 0 else " (noon)" if h == 12 else " (midnight, end of day)" if h == 24 else "")
-HOURS_OPEN = [(h, hlabel(h)) for h in range(0, 24)]     # opening time choices: 12:00 AM ... 11:00 PM
-HOURS_CLOSE = [(h, hlabel(h)) for h in range(1, 25)]    # closing time choices: 1:00 AM ... 12:00 AM (end of day)
+HOURS_OPEN = [(h, hlabel(h)) for h in range(0, 24)]   
+HOURS_CLOSE = [(h, hlabel(h)) for h in range(1, 25)]    
 def hrs(o, c): return "Open 24 hours" if (o, c) == (0, 24) else "Open %s to %s" % (hl(o), hl(c))
 def toint(x):
     try: v = int(str(x).strip())
     except (TypeError, ValueError): return None
-    return v if abs(v) < 2**31 else None   # keeps absurd ids away from SQLite (OverflowError -> 500)
+    return v if abs(v) < 2**31 else None   
 def cents(x):
     x = str(x).strip().replace(",", "")
     if len(x) > 20: return None
@@ -66,34 +56,31 @@ def cents(x):
     except InvalidOperation: return None
     if not d.is_finite(): return None
     c = int((d * 100).to_integral_value())
-    return c if 100 <= c <= 10_000_000 else None   # P1 - P100,000
+    return c if 100 <= c <= 10_000_000 else None
 def past(day, hour): return datetime.strptime(day, "%Y-%m-%d") + timedelta(hours=hour) <= local_now()
 def split_fee(dep):
     fee = int((Decimal(dep) * Decimal(str(FEE_PCT)) / 100).quantize(Decimal(1), rounding=ROUND_HALF_UP)); return fee, dep - fee
 RATING_SQL = "(SELECT ROUND(AVG(stars), 1) FROM reviews r WHERE r.venue_id=v.id) rating, (SELECT COUNT(*) FROM reviews r WHERE r.venue_id=v.id) nrev"
 
-# ---- account recovery helpers
-RESET_MIN = 60                                   # password reset links (emailed or made by the admin) work for 60 minutes, once
-CODE_ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # no 0/O or 1/I, easy to copy by hand
+RESET_MIN = 60
+CODE_ABC = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 def new_code():
     s = "".join(secrets.choice(CODE_ABC) for _ in range(12)); return "-".join((s[:4], s[4:8], s[8:]))
 def norm_code(x): return re.sub(r"[^A-Z0-9]", "", str(x or "").upper())[:24]
-def tok_hash(t): return hashlib.sha256(str(t).encode()).hexdigest()   # reset tokens are stored hashed
+def tok_hash(t): return hashlib.sha256(str(t).encode()).hexdigest()
 def initials(name):
     parts = [p for p in str(name or "").split() if p]
     return ((parts[0][0] + (parts[-1][0] if len(parts) > 1 else "")) if parts else "?").upper()
-UCOLS = "id,name,email,pw,role,active,phone,recovery,ver,bio,photo_v,verified"   # every user column except the photo bytes
+UCOLS = "id,name,email,pw,role,active,phone,recovery,ver,bio,photo_v,verified"
 def km(a_lat, a_lng, b_lat, b_lng):
-    """Great-circle distance in kilometres (haversine)."""
     from math import radians, sin, cos, asin, sqrt
     p1, p2 = radians(a_lat), radians(b_lat); dp, dl = p2 - p1, radians(b_lng - a_lng)
     return 6371 * 2 * asin(sqrt(sin(dp / 2) ** 2 + cos(p1) * cos(p2) * sin(dl / 2) ** 2))
 def tofloat(x, lo, hi):
     try: v = float(str(x).strip())
     except (TypeError, ValueError): return None
-    return v if lo <= v <= hi else None   # also rejects nan/inf
+    return v if lo <= v <= hi else None
 def parse_coords(text):
-    """Pull (lat, lng) from a pasted Google Maps link or a plain '7.4478, 125.8078'."""
     t = str(text or "")[:300]
     for pat in (r"@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)",
                 r"!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)",
@@ -105,17 +92,17 @@ def parse_coords(text):
             if lat is not None and lng is not None:
                 return lat, lng
     return None
-def like(s): return "%" + re.sub(r"([\\%_])", r"\\\1", s) + "%"   # LIKE pattern with wildcards escaped
+def like(s): return "%" + re.sub(r"([\\%_])", r"\\\1", s) + "%"
 def pw_err(pw, confirm):
     return ("Password must be 8-100 characters." if not 8 <= len(pw) <= 100 else
             "Passwords do not match." if pw != confirm else None)
 
 app = Flask(__name__, template_folder=os.path.join(FRONTEND, "templates"), static_folder=os.path.join(FRONTEND, "static"))
-def asset(name):   # the ?v= number makes browsers reload a changed file
+def asset(name):
     return url_for("static", filename=name, v=int(os.path.getmtime(os.path.join(app.static_folder, name))))
 app.add_template_global(asset)
-PHOTO_REL = "uploads/courts"                # court photos are saved in static/uploads/courts/
-MAX_PHOTOS = 6                              # per court
+PHOTO_REL = "uploads/courts"
+MAX_PHOTOS = 6
 def photo_path(name): return os.path.join(app.static_folder, PHOTO_REL, name)
 def restore_photo(p):
     path = photo_path(p["file"])
@@ -126,20 +113,18 @@ def restore_photo(p):
     with open(path, "wb") as f: f.write(row["data"])
     return True
 def court_photos(venue_id):
-    """{court_id: [photo rows]} for one venue. Rows whose file is missing from static/ are skipped."""
     out = {}
     for p in q("SELECT p.id, p.court_id, p.file FROM court_photos p JOIN courts c ON c.id=p.court_id WHERE c.venue_id=? ORDER BY p.id", venue_id):
         if restore_photo(p): out.setdefault(p["court_id"], []).append(p)
     return out
 def csp(nonce):
-    """Only our own files may load."""
     return ("default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'nonce-%s'; "
             "img-src 'self'; form-action 'self'; base-uri 'none'" % nonce)
 def _secret():
     if os.environ.get("SECRET_KEY"): return os.environ["SECRET_KEY"]
     p = os.path.join(HERE, ".secret")
     try:
-        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)   # owner-only, race-safe
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f: f.write(secrets.token_hex(32))
     except FileExistsError: pass
     with open(p) as f: return f.read().strip()
@@ -169,7 +154,6 @@ def _close(_):
 SECRET_FIELD = re.compile(r"^t$|pw|pass|confirm|current|code|token|recovery", re.I)
 @app.after_request
 def log_input(resp):
-    """Save what people typed or uploaded in activity_log. Passwords, codes and tokens are hidden."""
     if request.endpoint == "static" or not (request.method == "POST" or request.args): return resp
     try:
         data = {}
@@ -180,12 +164,11 @@ def log_input(resp):
         path = re.sub(r"(/(?:reset|verify|confirm)[^/]*/)[^/]+", r"\1***", request.path)
         ex("INSERT INTO activity_log(user_id,method,path,data,status,created) VALUES(?,?,?,?,?,?)",
            session.get("uid"), request.method, path[:300], json.dumps(data, ensure_ascii=False)[:20000], resp.status_code, now())
-    except Exception as e:   # logging must never break the page
+    except Exception as e:
         print("[PlayCourt] activity log skipped:", type(e).__name__, flush=True)
     return resp
 
 def release(b, status):
-    """Release a pending hold (slot -> open, booking -> failed/expired)."""
     with tx() as d:
         if d.execute("UPDATE bookings SET status=? WHERE id=? AND status='pending'", (status, b["id"])).rowcount and b["slot_id"]:
             d.execute("UPDATE slots SET status='open' WHERE id=? AND status='pending'", (b["slot_id"],))
@@ -197,7 +180,7 @@ def ensure_slots(v, day):
     n = one("SELECT (SELECT COUNT(*) FROM courts WHERE venue_id=?) * ? ", v["id"], v["close_h"] - v["open_h"])[0]
     have = one("SELECT COUNT(*) FROM slots s JOIN courts c ON c.id=s.court_id WHERE c.venue_id=? AND s.day=? AND s.hour>=? AND s.hour<?",
                v["id"], day, v["open_h"], v["close_h"])[0]
-    if have >= n: return      # GET requests only take the write lock when slots are actually missing
+    if have >= n: return
     with tx() as d:
         for c in d.execute("SELECT id FROM courts WHERE venue_id=?", (v["id"],)).fetchall():
             for h in range(v["open_h"], v["close_h"]):
@@ -206,7 +189,6 @@ def ensure_slots(v, day):
 def note(d, uid, msg): d.execute("INSERT INTO notes(user_id,msg,created) VALUES(?,?,?)", (uid, msg, now()))
 
 def settle(b, ok):
-    """Flowchart Fig. 3: payment success -> save + calendar BOOKED + confirmations; failure -> slot OPEN."""
     with tx() as d:
         if d.execute("UPDATE bookings SET status=?, paid_at=? WHERE id=? AND status='pending'",
                      ("paid" if ok else "failed", now() if ok else None, b["id"])).rowcount != 1:
@@ -218,26 +200,25 @@ def settle(b, ok):
             note(d, b["owner_id"], "New booking %s from %s: %s. You will receive %s." % (b["ref"], cap, b["label"], peso(b["deposit"] - b["fee"])))
     return True
 
-# ---------------------------------------------------------------- auth plumbing
 FAILS = {}
-DUMMY_HASH = generate_password_hash("not-a-real-password")   # equalises timing so unknown emails cannot be probed
+DUMMY_HASH = generate_password_hash("not-a-real-password")
 def prune_fails():
-    if len(FAILS) > 2000:   # the lockout table must not grow forever
+    if len(FAILS) > 2000:
         cut = datetime.now() - timedelta(minutes=5)
         for k in [k for k, v in FAILS.items() if not v or v[-1] < cut]: FAILS.pop(k, None)
 def safe_next(n):
-    ok = n.startswith("/") and not n.startswith("//") and not any(c in n for c in "\\\r\n")   # "/\\evil.com" is an open redirect in browsers
+    ok = n.startswith("/") and not n.startswith("//") and not any(c in n for c in "\\\r\n")
     return n if ok else url_for("dash")
 @app.before_request
 def _pre():
-    if request.endpoint == "static": g.user = None; return   # static downloads need no session or database
-    if request.endpoint == "add_photo": request.max_content_length = 400 * 1024   # must be set before request.form is read
+    if request.endpoint == "static": g.user = None; return
+    if request.endpoint == "add_photo": request.max_content_length = 400 * 1024
     session.setdefault("t", secrets.token_hex(16))
     g.user = None
-    g.nonce = secrets.token_urlsafe(16)   # per-request nonce so only our inline script may run
+    g.nonce = secrets.token_urlsafe(16)
     if session.get("uid"):
         u = one("SELECT " + UCOLS + " FROM users WHERE id=? AND active=1", session["uid"])
-        if u and u["ver"] == session.get("ver", 0): g.user = u   # a password change logs out every other device
+        if u and u["ver"] == session.get("ver", 0): g.user = u
         else: session.pop("uid", None); session.pop("ver", None)
     if request.method == "POST" and not secrets.compare_digest(request.form.get("t", "").encode(), session["t"].encode()): abort(400)
     expire()
@@ -245,9 +226,9 @@ def _pre():
 def _sec(r):
     r.headers.update({"X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
                       "Content-Security-Policy": csp(g.get("nonce", ""))})
-    if request.endpoint == "avatar": return r   # photos carry their own cache header
+    if request.endpoint == "avatar": return r
     if g.get("user") or request.endpoint in ("forgot", "reset", "recovery_code", "verify_link", "check_email", "resend"):
-        r.headers["Cache-Control"] = "no-store"   # never cache logged-in or recovery pages
+        r.headers["Cache-Control"] = "no-store"
     return r
 @app.context_processor
 def _ctx():
@@ -275,30 +256,25 @@ for _c in (400, 403, 404, 405, 413, 500): app.register_error_handler(_c, _err)
 @app.errorhandler(database.OperationalError)
 def _busy(e): return render_template("err.html", code=503, name="Busy", msg=ERR[503]), 503
 
-# ---------------------------------------------------------------- email: confirmation + password reset links
-MAIL_FROM = os.environ.get("PLAYCOURT_MAIL_FROM") or os.environ.get("MAIL_FROM") or os.environ.get("SMTP_FROM") or ""   # a sender you verified in Brevo, e.g. noreply@yourdomain.ph
-BREVO_KEY = os.environ.get("BREVO_API_KEY", "")     # Brevo v3 API key. Uses HTTPS, so it works where SMTP ports are blocked (Render free plan)
-SMTP_HOST = os.environ.get("SMTP_HOST", "")         # or any SMTP server instead of Brevo's API
+MAIL_FROM = os.environ.get("PLAYCOURT_MAIL_FROM") or os.environ.get("MAIL_FROM") or os.environ.get("SMTP_FROM") or ""
+BREVO_KEY = os.environ.get("BREVO_API_KEY", "")
+SMTP_HOST = os.environ.get("SMTP_HOST", "")
 try: SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 except ValueError: SMTP_PORT = 587
 SMTP_USER, SMTP_PASS = os.environ.get("SMTP_USER", ""), os.environ.get("SMTP_PASS", "")
-BASE_URL = (os.environ.get("PLAYCOURT_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")   # public address; emailed links are built from this (Render sets RENDER_EXTERNAL_URL by itself)
-VERIFY_HOURS = 24    # a confirmation link works for 24 hours
-RESEND_SEC = 60      # one email per account per minute at most (stops mail-bombing)
+BASE_URL = (os.environ.get("PLAYCOURT_BASE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+VERIFY_HOURS = 24
+RESEND_SEC = 60
 
 def site_url(path):
-    """Absolute link for an email. Built from PLAYCOURT_BASE_URL, never from the Host header (a forged Host would poison reset links).
-    Without it, only localhost is trusted (local testing). Returns None when no safe address is known."""
     if BASE_URL: return BASE_URL + path
     if has_request_context() and urlsplit(request.host_url).hostname in ("localhost", "127.0.0.1", "::1"):
         return request.host_url.rstrip("/") + path
     return None
 def mail_ready():
-    """True when emails can really be sent. When False, sign-up skips email confirmation (local testing) and the admin sees a warning."""
     return bool(MAIL_FROM and (BREVO_KEY or SMTP_HOST) and site_url("/"))
 
 def send_mail(to, subject, text, html=None):
-    """Send one email via Brevo's HTTPS API (BREVO_API_KEY) or plain SMTP (SMTP_HOST). True if the service accepted it. Never raises."""
     if BREVO_KEY:
         m = re.search(r"<([^>]+)>", MAIL_FROM); sender = (m.group(1) if m else MAIL_FROM).strip()
         body = {"sender": {"name": "PlayCourt", "email": sender}, "to": [{"email": to}], "subject": subject, "textContent": text}
@@ -307,7 +283,7 @@ def send_mail(to, subject, text, html=None):
                                      headers={"api-key": BREVO_KEY, "content-type": "application/json", "accept": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=12) as r: return 200 <= r.status < 300
-        except Exception as e:   # HTTPError carries Brevo's reason (unverified sender, blocked IP, inactive account...): print it so it can be fixed
+        except Exception as e:
             why = e.read()[:300].decode("utf-8", "replace") if hasattr(e, "read") else ""
             print("[PlayCourt] Brevo did not send the email:", e, why, flush=True); return False
     if SMTP_HOST:
@@ -326,7 +302,6 @@ def send_mail(to, subject, text, html=None):
     print("[PlayCourt] Email is not set up: set MAIL_FROM and BREVO_API_KEY (or SMTP_HOST).", flush=True); return False
 
 def issue_token(d, uid, kind, minutes):
-    """New one-time link token for a user (call inside tx()). Only its hash is stored. Older links of that kind stop working."""
     t = secrets.token_urlsafe(32)
     d.execute("DELETE FROM email_tokens WHERE expires<? OR (user_id=? AND kind=?)", (now(), uid, kind))
     d.execute("INSERT INTO email_tokens(user_id,kind,token,created,expires) VALUES(?,?,?,?,?)",
@@ -341,7 +316,6 @@ LINKS = {"verify": ("Confirm your PlayCourt email", "Welcome to PlayCourt! Press
          "reset": ("Reset your PlayCourt password", "We got a request to reset your PlayCourt password. Press the button to choose a new one.",
                    "Choose a new password", "/reset/", RESET_MIN, "%d minutes" % RESET_MIN, "If you did not ask for this, ignore this email. Your password stays the same.")}
 def send_link(u, kind):
-    """Email the user a one-time 'verify' or 'reset' link. u needs id, name, email. Returns True if the mail service accepted it."""
     subject, intro, button, path, minutes, life, ignore = LINKS[kind]
     with tx() as d: t = issue_token(d, u["id"], kind, minutes)
     link = site_url(path + t) or ""; first = (u["name"].split() or ["there"])[0]
@@ -352,16 +326,15 @@ def send_link(u, kind):
             '<p style="font-size:13px;color:#555">Button not working? Copy this link into your browser:<br>%s</p>'
             '<p style="font-size:13px;color:#555">This link works for %s. %s</p></div>') % (escape(first), intro, link, button, link, life, ignore)
     ok = bool(send_mail(u["email"], subject, text, html))
-    if not ok: ex("DELETE FROM email_tokens WHERE user_id=? AND kind=?", u["id"], kind)   # so the person can try again right away
+    if not ok: ex("DELETE FROM email_tokens WHERE user_id=? AND kind=?", u["id"], kind)
     return ok
 
-# ---------------------------------------------------------------- public + auth
 @app.get("/")
 def home():
     sport = request.args.get("sport"); sport = sport if sport in SPORTS else None
     find = request.args.get("q", "").strip()[:60]; mx = toint(request.args.get("max")); where, a = [], []
     if sport: where.append("c.sport=?"); a.append(sport)
-    if find: where.append("(v.name LIKE ? OR v.address LIKE ?)"); a += ["%" + find + "%"] * 2   # name or barangay
+    if find: where.append("(v.name LIKE ? OR v.address LIKE ?)"); a += ["%" + find + "%"] * 2
     vs = q("SELECT v.*, group_concat(DISTINCT c.sport) sports, MIN(c.rate) low, " + RATING_SQL + " FROM venues v JOIN courts c ON c.venue_id=v.id "
            + ("WHERE " + " AND ".join(where) + " " if where else "") + "GROUP BY v.id "
            + ("HAVING MIN(c.rate)<=? " if mx and mx > 0 else "") + "ORDER BY v.name", *(a + ([mx * 100] if mx and mx > 0 else [])))
@@ -383,7 +356,7 @@ def register():
                "Enter a valid email address." if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120 else
                pw_err(pw, confirm) or
                ("Choose Team Captain or Venue Owner." if role not in ("captain", "owner") else None))
-        if not err and (BREVO_KEY or SMTP_HOST) and not mail_ready():   # email is switched on but incomplete: never skip confirmation
+        if not err and (BREVO_KEY or SMTP_HOST) and not mail_ready():
             err = "Sign-up emails are not set up correctly on this server yet (MAIL_FROM or the site address is missing). Please tell the site admin."
             print("[PlayCourt] Sign-up blocked: set MAIL_FROM and PLAYCOURT_BASE_URL.", flush=True)
         if not err:
@@ -393,12 +366,12 @@ def register():
                 if u and u["verified"]: err = "That email is already registered."
                 elif u and ready and recently_mailed(u["id"]):
                     err = "We just emailed a confirmation link to that address. Please wait a minute, then try again."
-                elif u:   # an unconfirmed leftover (abandoned, or someone else typed this address): the new sign-up takes it over, the old link dies
+                elif u:
                     d.execute("UPDATE users SET name=?, pw=?, role=?, verified=? WHERE id=?", (name, pw_hash, role, 0 if ready else 1, u["id"])); uid = u["id"]
                 else:
                     uid = d.execute("INSERT INTO users(name,email,pw,role,verified) VALUES(?,?,?,?,?)", (name, email, pw_hash, role, 0 if ready else 1)).lastrowid
             if uid:
-                if not ready:   # no email service on this server (local testing): skip confirmation so the app still works
+                if not ready:
                     flash("Account created. Email is not set up on this server, so confirmation was skipped (local testing). You can log in now.", "ok")
                     return redirect(url_for("login"))
                 session["vemail"] = email; session.pop("vfail", None)
@@ -411,14 +384,12 @@ def register():
 
 @app.get("/check-email")
 def check_email():
-    """Shown after sign-up: tells the person to open the link we emailed."""
     email = session.get("vemail")
     if not email: return redirect(url_for("register"))
     return render_template("check.html", email=email, hours=VERIFY_HOURS, failed=bool(session.pop("vfail", None)))
 
 @app.route("/resend", methods=["GET", "POST"])
 def resend():
-    """Send a new confirmation link. The answer is the same for every address, so nobody can probe which emails have accounts."""
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
         if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email) or len(email) > 120:
@@ -432,7 +403,6 @@ def resend():
 
 @app.get("/verify/<token>")
 def verify_link(token):
-    """The link in the confirmation email. Opening it twice is harmless."""
     r = one("SELECT user_id, expires FROM email_tokens WHERE kind='verify' AND token=?", tok_hash(token[:100]))
     if not r or r["expires"] < now(): return render_template("verify_bad.html"), 400
     ex("UPDATE users SET verified=1 WHERE id=?", r["user_id"])
@@ -462,9 +432,7 @@ def login():
 @app.post("/logout")
 def logout(): session.clear(); return redirect(url_for("home"))
 
-# ---------------------------------------------------------------- forgot password + profile
 def finish_reset(d, uid, pw, how):
-    """Set a new password, issue a new recovery code, kill old sessions and reset links. Runs inside tx()."""
     code = new_code()
     d.execute("UPDATE users SET pw=?, recovery=?, ver=ver+1 WHERE id=?", (generate_password_hash(pw), generate_password_hash(norm_code(code)), uid))
     d.execute("DELETE FROM email_tokens WHERE user_id=? AND kind='reset'", (uid,))
@@ -473,7 +441,6 @@ def finish_reset(d, uid, pw, how):
 
 @app.get("/recovery-code")
 def recovery_code():
-    """Shows a freshly issued recovery code exactly once."""
     code = session.pop("newcode", None)
     if not code: return redirect(url_for("profile") if g.user else url_for("login"))
     return render_template("recovery.html", code=code)
@@ -483,10 +450,10 @@ def forgot():
     if g.user: return redirect(url_for("profile"))
     if request.method == "POST":
         f = request.form; email = f.get("email", "").strip().lower()
-        if f.get("mode") == "link":   # "email me a link": same answer for every address, so nobody can probe who has an account
+        if f.get("mode") == "link":
             u = one("SELECT id, name, email, verified, active FROM users WHERE email=?", email) if email else None
             if u and u["active"] and mail_ready() and not recently_mailed(u["id"]):
-                send_link(u, "reset" if u["verified"] else "verify")   # an unconfirmed account gets a confirmation link instead
+                send_link(u, "reset" if u["verified"] else "verify")
             flash("If that email has a PlayCourt account, we sent a link to it. Check your inbox and spam folder.", "ok")
             return render_template("forgot.html")
         pw = f.get("password", "")
@@ -510,7 +477,6 @@ def forgot():
 
 @app.route("/reset/<token>", methods=["GET", "POST"])
 def reset(token):
-    """One-time link: emailed to the person, or made by the admin for someone who cannot get email."""
     r = one("SELECT t.id, t.user_id, u.name, u.email FROM email_tokens t JOIN users u ON u.id=t.user_id "
             "WHERE t.kind='reset' AND t.token=? AND t.expires>? AND u.active=1", tok_hash(token[:100]), now())
     if r and request.method == "POST":
@@ -551,10 +517,9 @@ def profile():
                 with tx() as d:
                     d.execute("UPDATE users SET pw=?, ver=ver+1 WHERE id=?", (generate_password_hash(pw), u["id"]))
                     note(d, u["id"], "Your password was changed. Other devices were logged out.")
-                session["ver"] = u["ver"] + 1   # stay logged in here
+                session["ver"] = u["ver"] + 1
                 flash("Password changed. You were logged out on other devices.", "ok")
         elif do == "photo":
-            # the browser shrinks the picture to a 256px JPEG before upload (see base.html), so no image library is needed here
             try: data = base64.b64decode(f.get("photo", ""), validate=True)
             except (ValueError, TypeError): data = b""
             if not (1000 <= len(data) <= 45_000 and data[:3] == b"\xff\xd8\xff" and data.rstrip(b"\0")[-2:] == b"\xff\xd9"):
@@ -580,15 +545,12 @@ def profile():
     else: stats = [("Users", one("SELECT COUNT(*) FROM users")[0]), ("Paid bookings", one("SELECT COUNT(*) FROM bookings WHERE status='paid'")[0])]
     return render_template("profile.html", stats=stats)
 
-# ---------------------------------------------------------------- people, search, discoveries
 def avatar_tag(u, cls=""):
-    """Profile picture if the user uploaded one, otherwise their initials. u needs id, name, photo_v."""
     if u["photo_v"]:
         return Markup('<img class="av %s" src="%s" alt="" loading="lazy">') % (cls, url_for("avatar", id=u["id"], v=u["photo_v"]))
     return Markup('<span class="av %s" aria-hidden="true">%s</span>') % (cls, initials(u["name"]))
 
 def venue_cards(sport=None, owner=None):
-    """Venues (with at least one court) as dicts: sports list, lowest rate, location."""
     where, a = [], []
     if sport: where.append("v.id IN (SELECT venue_id FROM courts WHERE sport=?)"); a.append(sport)
     if owner: where.append("v.owner_id=?"); a.append(owner)
@@ -599,12 +561,11 @@ def venue_cards(sport=None, owner=None):
 def avatar(id):
     r = one("SELECT photo FROM users WHERE id=? AND photo IS NOT NULL", id) or abort(404)
     resp = Response(bytes(r["photo"]), mimetype="image/jpeg")
-    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"   # the URL changes (?v=) whenever the photo does
+    resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     return resp
 
 @app.get("/u/<int:id>")
 def person(id):
-    """Public profile: picture, description, venues (owners) or liga teams (captains). Email and phone stay private."""
     u = one("SELECT " + UCOLS + " FROM users WHERE id=?", id) or abort(404)
     is_admin = bool(g.user and g.user["role"] == "admin"); is_me = bool(g.user and g.user["id"] == id)
     if (u["role"] == "admin" or not u["active"]) and not (is_admin or is_me): abort(404)
@@ -636,7 +597,6 @@ def search():
 
 @app.get("/discover")
 def discover():
-    """Discoveries: venues near you (browser location), popular this month, recently viewed, newly added."""
     a = request.args; sport = a.get("sport"); sport = sport if sport in SPORTS else None
     lat, lng = tofloat(a.get("lat"), -90, 90), tofloat(a.get("lng"), -180, 180)
     if lat is None and a.get("brgy") in BARANGAYS:
@@ -646,7 +606,7 @@ def discover():
     if lat is not None and lng is not None:
         located = sorted(({**v, "km": km(lat, lng, v["lat"], v["lng"])} for v in vs if v["lat"] is not None), key=lambda v: v["km"])
         near = [v for v in located if v["km"] <= rad]
-        if not near and located: near, far = located[:3], True   # nothing in range: show the closest few anyway
+        if not near and located: near, far = located[:3], True
     cut = (local_now() - timedelta(days=30)).strftime(TS)
     pop = {r["venue_id"]: r["n"] for r in q("SELECT venue_id, COUNT(*) n FROM bookings WHERE status='paid' AND paid_at>=? GROUP BY venue_id", cut)}
     popular = [{**v, "nbk": pop[v["id"]]} for v in sorted((v for v in vs if v["id"] in pop), key=lambda v: (-pop[v["id"]], v["name"]))[:6]]
@@ -671,15 +631,12 @@ def venue_location(id):
             flash("Location saved. Players nearby can now find this venue in Discoveries.", "ok")
     return redirect(url_for("venue", id=v["id"]))
 
-# ---------------------------------------------------------------- dashboards
 def income(owner_id=None, month=None):
-    """Income per venue; month ('YYYY-MM') limits it to bookings paid in that month."""
     a = ([month + "%"] if month else []) + ([owner_id] if owner_id else [])
     return q("SELECT v.id, v.name, COUNT(b.id) n, COALESCE(SUM(b.deposit),0) gross, COALESCE(SUM(b.fee),0) fee, "
              "COALESCE(SUM(b.deposit-b.fee),0) net FROM venues v LEFT JOIN bookings b ON b.venue_id=v.id AND b.status='paid' "
              + ("AND b.paid_at LIKE ? " if month else "") + ("WHERE v.owner_id=? " if owner_id else "") + "GROUP BY v.id ORDER BY v.name", *a)
 def monthly(owner_id=None):
-    """Last 12 months of paid bookings, newest first."""
     return q("SELECT substr(paid_at,1,7) m, COUNT(*) n, SUM(deposit) gross, SUM(fee) fee, SUM(deposit-fee) net FROM bookings "
              "WHERE status='paid'" + (" AND owner_id=?" if owner_id else "") + " GROUP BY m ORDER BY m DESC LIMIT 12", *([owner_id] if owner_id else []))
 def get_month():
@@ -711,14 +668,12 @@ def dash():
         x["bks"] = q("SELECT b.*, o.name oname FROM bookings b JOIN users o ON o.id=b.owner_id WHERE b.status='paid' ORDER BY b.id DESC")
     return render_template("dash.html", notes=notes, **x)
 
-# ---------------------------------------------------------------- venues, calendar, owner tools
 def get_day():
     lo, hi = today(), today() + timedelta(days=30)
     try: d = datetime.strptime(request.args.get("day", ""), "%Y-%m-%d").date()
     except ValueError: d = lo
     return min(max(d, lo), hi), lo, hi
 def nav_days(d, lo, hi):
-    """Previous / next day links for the calendars (None at the ends of the 30-day window)."""
     return dict(prev=(d - timedelta(days=1)).isoformat() if d > lo else None, next=(d + timedelta(days=1)).isoformat() if d < hi else None)
 
 @app.get("/venue/<int:id>")
@@ -730,7 +685,7 @@ def venue(id):
     for s in q("SELECT s.* FROM slots s JOIN courts c ON c.id=s.court_id WHERE c.venue_id=? AND s.day=?", id, day):
         grid[s["court_id"]][s["hour"]] = dict(s, past=past(day, s["hour"]))
     mine = bool(g.user and g.user["id"] == v["owner_id"])
-    session["seen"] = ([id] + [i for i in session.get("seen", []) if i != id])[:6]   # "Recently viewed" in Discoveries
+    session["seen"] = ([id] + [i for i in session.get("seen", []) if i != id])[:6]
     owner = one("SELECT id, name, photo_v, active FROM users WHERE id=?", v["owner_id"])
     rev = venue_reviews(id)
     return render_template("venue.html", v=v, day=day, lo=lo.isoformat(), hi=hi.isoformat(), courts=courts, owner=owner,
@@ -738,13 +693,11 @@ def venue(id):
 
 @app.get("/play")
 def play():
-    """Step 1 of booking: choose a type of court."""
     rows = {r["sport"]: r for r in q("SELECT sport, COUNT(*) courts, COUNT(DISTINCT venue_id) venues, MIN(rate) low FROM courts GROUP BY sport")}
     return render_template("play.html", rows=rows)
 
 @app.get("/play/<sport>")
 def play_sport(sport):
-    """Step 2: every venue/court of that sport with its open hours for the chosen day; one click books a slot."""
     if sport not in SPORTS: abort(404)
     d, lo, hi = get_day(); day = d.isoformat(); out = []
     for v in q("SELECT DISTINCT v.* FROM venues v JOIN courts c ON c.venue_id=v.id WHERE c.sport=? ORDER BY v.name", sport):
@@ -785,7 +738,6 @@ def add_court():
 def add_photo(id):
     c = one("SELECT * FROM courts WHERE id=?", id) or abort(404)
     own_venue(c["venue_id"])
-    # the browser shrinks the picture to a JPEG before upload (see base.html), so no image library is needed here
     try: data = base64.b64decode(request.form.get("photo", ""), validate=True)
     except (ValueError, TypeError): data = b""
     if not (1000 <= len(data) <= 230_000 and data[:3] == b"\xff\xd8\xff" and data.rstrip(b"\0")[-2:] == b"\xff\xd9"):
@@ -793,7 +745,7 @@ def add_photo(id):
     elif len(court_photos(c["venue_id"]).get(id, [])) >= MAX_PHOTOS:
         flash("A court can have up to %d photos. Remove one first." % MAX_PHOTOS, "err")
     else:
-        name = secrets.token_hex(16) + ".jpg"   # never use the uploaded file name
+        name = secrets.token_hex(16) + ".jpg"
         os.makedirs(photo_path(""), exist_ok=True)
         with open(photo_path(name), "wb") as f: f.write(data)
         ex("INSERT INTO court_photos(court_id,file,data) VALUES(?,?,?)", id, name, data)
@@ -836,7 +788,6 @@ def add_liga():
         flash("Liga created.", "ok")
     return redirect(url_for("dash"))
 
-# ---- owner: edit and delete
 @app.post("/owner/venue/<int:id>/edit")
 @need("owner")
 def edit_venue(id):
@@ -874,7 +825,7 @@ def delete_court(id):
             flash("This court has paid or pending bookings (kept for your income reports), so it cannot be deleted. Close its slots instead.", "err")
             return back
         files = [r["file"] for r in d.execute("SELECT file FROM court_photos WHERE court_id=?", (id,)).fetchall()]
-        d.execute("DELETE FROM bookings WHERE slot_id IN (SELECT id FROM slots WHERE court_id=?)", (id,))   # failed/expired holds only
+        d.execute("DELETE FROM bookings WHERE slot_id IN (SELECT id FROM slots WHERE court_id=?)", (id,))
         d.execute("DELETE FROM slots WHERE court_id=?", (id,))
         d.execute("DELETE FROM court_photos WHERE court_id=?", (id,))
         d.execute("DELETE FROM courts WHERE id=?", (id,))
@@ -911,7 +862,6 @@ def delete_liga(id):
             d.execute("DELETE FROM bookings WHERE liga_id=?", (id,)); d.execute("DELETE FROM ligas WHERE id=?", (id,)); flash("Liga deleted.", "ok")
     return redirect(url_for("dash"))
 
-# ---------------------------------------------------------------- booking (Fig. 2) and payment (Fig. 3)
 def new_ref(): return "PC-" + secrets.token_hex(4).upper()
 def holds(d): return d.execute("SELECT COUNT(*) FROM bookings WHERE user_id=? AND status='pending'", (g.user["id"],)).fetchone()[0]
 
@@ -926,7 +876,7 @@ def book():
         back = url_for("venue", id=s["vid"], day=s["day"])
         if past(s["day"], s["hour"]): flash("That time has already passed.", "err"); return redirect(back)
         if holds(d) >= MAX_HOLDS: flash("You already have %d unpaid reservations. Pay or cancel one first." % MAX_HOLDS, "err"); return redirect(url_for("dash"))
-        if d.execute("UPDATE slots SET status='pending' WHERE id=? AND status='open'", (sid,)).rowcount != 1:   # atomic lock
+        if d.execute("UPDATE slots SET status='pending' WHERE id=? AND status='open'", (sid,)).rowcount != 1:
             flash("Sorry, that slot is no longer available.", "err"); return redirect(back)
         dep = (s["rate"] * DEPOSIT_PCT + 50) // 100; fee, _ = split_fee(dep)
         d.execute("INSERT INTO bookings(ref,user_id,owner_id,venue_id,kind,slot_id,label,deposit,fee,created) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -940,7 +890,6 @@ def ligas():
     return render_template("ligas.html", ligas=ls, teams=liga_teams([l["id"] for l in ls]))
 
 def liga_teams(ids):
-    """Paid teams per liga, in sign-up order: {liga_id: [team, ...]}."""
     out = {i: [] for i in ids}
     if ids:
         for r in q("SELECT liga_id, team FROM bookings WHERE kind='liga' AND status='paid' AND liga_id IN (%s) ORDER BY paid_at" % ",".join("?" * len(ids)), *ids):
@@ -982,19 +931,15 @@ def pay(ref):
 @app.get("/booked/<ref>")
 @need("captain")
 def booked(ref):
-    """Flowchart Fig. 3 end: confirmation the captain can show at the venue."""
     b = one("SELECT b.*, v.name vname, v.address, s.day, s.hour FROM bookings b JOIN venues v ON v.id=b.venue_id "
             "LEFT JOIN slots s ON s.id=b.slot_id WHERE b.ref=? AND b.user_id=?", ref, g.user["id"]) or abort(404)
     if b["status"] != "paid": return redirect(url_for("pay", ref=ref))
     return render_template("booked.html", b=b)
 
-# ---- calendar file (.ics) for a confirmed court booking
 def ics_escape(s):
-    """Escape text for an .ics file: backslash, semicolon, comma and line breaks have special meaning there."""
     s = str(s or "").replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
     return s.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
 def ics_fold(line):
-    """An .ics line may hold at most 75 bytes; a longer one continues on the next line after one space."""
     parts, cur = [], ""
     for ch in line:
         if len((cur + ch).encode()) > (74 if parts else 75): parts.append(cur); cur = ch
@@ -1002,7 +947,6 @@ def ics_fold(line):
     parts.append(cur)
     return "\r\n ".join(parts)
 def make_ics(ref, label, venue, address, day, hour, stamp=None):
-    """One-hour calendar event for a court booking. The venue's local time is converted to UTC so it is right in any calendar."""
     start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=TZ) + timedelta(hours=hour)
     utc = lambda t: t.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//PlayCourt//Booking//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH",
@@ -1017,30 +961,24 @@ def make_ics(ref, label, venue, address, day, hour, stamp=None):
 @app.get("/booked/<ref>/calendar.ics")
 @need("captain")
 def booked_ics(ref):
-    """Download the confirmed booking as a calendar file (Google, Apple and Outlook calendars can all open it)."""
     b = one("SELECT b.ref, b.label, b.status, v.name vname, v.address, s.day, s.hour FROM bookings b JOIN venues v ON v.id=b.venue_id "
             "LEFT JOIN slots s ON s.id=b.slot_id WHERE b.ref=? AND b.user_id=?", ref, g.user["id"]) or abort(404)
-    if b["status"] != "paid" or not b["day"]: abort(404)   # only paid court bookings have a date and time
+    if b["status"] != "paid" or not b["day"]: abort(404)
     body = make_ics(b["ref"], b["label"], b["vname"], b["address"], b["day"], b["hour"])
     return Response(body, mimetype="text/calendar", headers={"Content-Disposition": 'attachment; filename="playcourt-%s.ics"' % b["ref"]})
 
-# ---- venue reviews and star ratings
 REVIEW_MAX = 500
 def star_bar(n):
-    """Five-star text (filled and empty stars) for a rating like 4.3, rounded to the nearest whole star."""
     k = max(0, min(5, int((n or 0) + 0.5)))
     return "\u2605" * k + "\u2606" * (5 - k)
 app.add_template_filter(star_bar, "stars")
 def rating_of(vid):
-    """Average stars (one decimal) and number of reviews for a venue."""
     r = one("SELECT COUNT(*) n, AVG(stars) avg FROM reviews WHERE venue_id=?", vid)
     return {"n": r["n"], "avg": round(r["avg"], 1) if r["n"] else 0}
 def played_here(uid, vid):
-    """A captain may review a venue once a paid court booking there has started (so every review comes from a real booking)."""
     rows = q("SELECT s.day, s.hour FROM bookings b JOIN slots s ON s.id=b.slot_id WHERE b.user_id=? AND b.venue_id=? AND b.kind='court' AND b.status='paid'", uid, vid)
     return any(past(r["day"], r["hour"]) for r in rows)
 def venue_reviews(vid):
-    """Everything the venue page needs: average, latest reviews, and whether this visitor can write one."""
     rows = q("SELECT r.id, r.user_id, r.stars, r.body, r.created, u.name FROM reviews r JOIN users u ON u.id=r.user_id WHERE r.venue_id=? ORDER BY r.id DESC LIMIT 30", vid)
     cap = bool(g.user and g.user["role"] == "captain")
     return dict(rating=rating_of(vid), reviews=rows, review_max=REVIEW_MAX, can_review=cap and played_here(g.user["id"], vid),
@@ -1049,7 +987,6 @@ def venue_reviews(vid):
 @app.post("/venue/<int:id>/review")
 @need("captain")
 def review_venue(id):
-    """Add or update the signed-in captain's review (one per venue)."""
     v = one("SELECT id, name, owner_id FROM venues WHERE id=?", id) or abort(404)
     stars = toint(request.form.get("stars")); body = request.form.get("body", "").strip()
     if stars is None or not 1 <= stars <= 5: flash("Choose a rating from 1 to 5 stars.", "err")
@@ -1061,20 +998,18 @@ def review_venue(id):
                 flash("Your review was updated.", "ok")
             else:
                 d.execute("INSERT INTO reviews(venue_id,user_id,stars,body,created) VALUES(?,?,?,?,?)", (id, g.user["id"], stars, body or None, now()))
-                note(d, v["owner_id"], "New review for %s: %d out of 5 stars." % (v["name"], stars))   # only for a new review, not every edit
+                note(d, v["owner_id"], "New review for %s: %d out of 5 stars." % (v["name"], stars))
                 flash("Thanks! Your review was posted.", "ok")
     return redirect(url_for("venue", id=id) + "#reviews")
 
 @app.post("/review/<int:id>/delete")
 @need()
 def delete_review(id):
-    """A reviewer can remove their own review; the admin can remove any review."""
     r = one("SELECT * FROM reviews WHERE id=?", id) or abort(404)
     if r["user_id"] != g.user["id"] and g.user["role"] != "admin": abort(403)
     ex("DELETE FROM reviews WHERE id=?", id); flash("Review deleted.", "ok")
     return redirect(url_for("venue", id=r["venue_id"]) + "#reviews")
 
-# ---------------------------------------------------------------- admin
 @app.post("/admin/user/<int:id>/toggle")
 @need("admin")
 def toggle_user(id):
@@ -1086,7 +1021,6 @@ def toggle_user(id):
 @app.post("/admin/user/<int:id>/verify")
 @need("admin")
 def admin_verify(id):
-    """Confirm someone's email by hand (for example when email is not set up yet)."""
     one("SELECT 1 FROM users WHERE id=?", id) or abort(404)
     ex("UPDATE users SET verified=1 WHERE id=?", id); ex("DELETE FROM email_tokens WHERE user_id=? AND kind='verify'", id)
     flash("Email marked as confirmed. They can log in now.", "ok")
@@ -1095,7 +1029,6 @@ def admin_verify(id):
 @app.post("/admin/user/<int:id>/reset")
 @need("admin")
 def admin_reset(id):
-    """Creates a one-time password reset link for a user who lost their recovery code."""
     u = one("SELECT * FROM users WHERE id=?", id) or abort(404)
     if u["role"] == "admin": flash("Administrators change their password from their own profile.", "err"); return redirect(url_for("dash"))
     with tx() as d: t = issue_token(d, id, "reset", RESET_MIN)
@@ -1107,7 +1040,7 @@ def admin_reset(id):
 @app.post("/admin/payout/<int:id>")
 @need("admin")
 def payout(id):
-    with tx() as d:   # release + owner notification succeed or fail together
+    with tx() as d:
         n = d.execute("UPDATE bookings SET payout_at=? WHERE id=? AND status='paid' AND payout_at IS NULL", (now(), id)).rowcount
         if n:
             b = d.execute("SELECT * FROM bookings WHERE id=?", (id,)).fetchone()
@@ -1115,7 +1048,6 @@ def payout(id):
     flash("Payout marked as released." if n else "Nothing to release.", "ok" if n else "err")
     return redirect(url_for("dash"))
 
-# ---------------------------------------------------------------- bootstrap
 def init(demo=False):
     c = database.create()
     if not c.execute("SELECT 1 FROM users WHERE role='admin'").fetchone():

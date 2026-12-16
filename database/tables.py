@@ -40,7 +40,7 @@ def create():
         c = Connection(database=False)
         c.execute("CREATE DATABASE IF NOT EXISTS `%s` CHARACTER SET utf8mb4" % name()); c.close()
     except OperationalError as e:
-        if e.args[0] not in (1044, 1045): raise   # hosted MySQL: the database already exists, no CREATE right
+        if e.args[0] not in (1044, 1045): raise   
     c = Connection()
     for table, cols in TABLES.items():
         c.execute("CREATE TABLE IF NOT EXISTS %s(%s) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" % (table, ", ".join(cols)))
